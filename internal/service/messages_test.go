@@ -20,7 +20,8 @@ func TestValidateSend(t *testing.T) {
 		{"too long", SendInput{ConversationID: "c", Body: strings.Repeat("a", MaxMessageBody+1)}, false},
 		{"max length in runes", SendInput{ConversationID: "c", Body: strings.Repeat("é", MaxMessageBody)}, true},
 		{"too many recipients", SendInput{To: []string{"a", "b", "c", "d", "e", "f"}, Body: "hi"}, false},
-		{"bad kind", SendInput{ConversationID: "c", Attachments: []AttachmentRef{{Kind: "photo", RefID: "x"}}}, false},
+		{"bad kind", SendInput{ConversationID: "c", Attachments: []AttachmentRef{{Kind: "audio", RefID: "x"}}}, false},
+		{"gif only", SendInput{ConversationID: "c", Attachments: []AttachmentRef{{Kind: AttachGIF, RefID: "xT9Igz"}}}, true},
 		{"blank ref", SendInput{ConversationID: "c", Attachments: []AttachmentRef{{Kind: AttachBook, RefID: " "}}}, false},
 		{"too many attachments", SendInput{ConversationID: "c", Attachments: make([]AttachmentRef, MaxMessageAttachments+1)}, false},
 		{"bad client id", SendInput{ConversationID: "c", Body: "hi", ClientID: "nope"}, false},
@@ -55,6 +56,8 @@ func TestPreviewText(t *testing.T) {
 		{"This is  SO\nyou", AttachBook, false, "This is SO you"},
 		{"", AttachList, false, "Sent a list"},
 		{"", AttachFusion, false, "Sent a Fusion"},
+		{"", AttachPhoto, false, "Sent a photo"},
+		{"", AttachSticker, false, "Sent a sticker"},
 		{"hi", AttachBook, true, "Message unsent"},
 		{"", "", false, ""},
 	}
@@ -66,5 +69,21 @@ func TestPreviewText(t *testing.T) {
 	long := previewText(strings.Repeat("あ", 200), "", false)
 	if n := len([]rune(long)); n != 120 || !strings.HasSuffix(long, "…") {
 		t.Errorf("long preview should be cut to 120 runes with an ellipsis, got %d runes", n)
+	}
+}
+
+func TestPlainExcerpt(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"<p>A <b>quiet</b> novel.</p><p>About&nbsp;grief &amp; tea.</p>", "A quiet novel. About grief & tea."},
+		{"  \n ", ""},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := plainExcerpt(c.in, 220); got != c.want {
+			t.Errorf("plainExcerpt(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+	if got := plainExcerpt(strings.Repeat("word ", 100), 30); len([]rune(got)) > 30 || !strings.HasSuffix(got, "…") {
+		t.Errorf("long blurb should be cut to 30 runes with an ellipsis, got %q", got)
 	}
 }

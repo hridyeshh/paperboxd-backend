@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"strconv"
 	"strings"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+
+	"github.com/hridyesh/paperboxd-backend/internal/external"
 )
 
 // Messages: 1:1 DMs with Paperboxd objects as attachments. Schema and the
@@ -32,15 +35,22 @@ const (
 	messagePageSize      = 50
 	conversationPageSize = 30
 	thoughtExcerptLen    = 280
+	bookBlurbLen         = 220
 )
 
-// Attachment kinds, matching the CHECK in migrations/000057.
+// Attachment kinds, matching the CHECK in migrations/000058.
 const (
 	AttachBook    = "book"
 	AttachList    = "list"
 	AttachThought = "thought"
 	AttachProfile = "profile"
 	AttachFusion  = "fusion"
+	// ref_id is a message_media id from UploadMedia.
+	AttachPhoto = "photo"
+	AttachVideo = "video"
+	// ref_id is a GIPHY id.
+	AttachGIF     = "gif"
+	AttachSticker = "sticker"
 )
 
 // Member states.
@@ -58,6 +68,7 @@ var (
 	ErrDailyConversationCap  = errors.New("daily new conversation limit reached")
 	ErrAttachmentUnavailable = errors.New("attachment unavailable")
 	ErrInvalidMessage        = errors.New("invalid message")
+	ErrGIFsDisabled          = errors.New("gifs are not configured")
 )
 
 // MessagePerson is the other side of a conversation.
@@ -168,17 +179,19 @@ type InboxBadge struct {
 type MessageService struct {
 	pool   *pgxpool.Pool
 	events *EventService
+	giphy  *external.GiphyClient // nil → GIFs and stickers can't be sent
 }
 
-func NewMessageService(pool *pgxpool.Pool, events *EventService) *MessageService {
-	return &MessageService{pool: pool, events: events}
+func NewMessageService(pool *pgxpool.Pool, events *EventService, giphy *external.GiphyClient) *MessageService {
+	return &MessageService{pool: pool, events: events, giphy: giphy}
 }
 
 // ── Validation (pure) ────────────────────────────────────────────────────────
 
 func validAttachKind(k string) bool {
 	switch k {
-	case AttachBook, AttachList, AttachThought, AttachProfile, AttachFusion:
+	case AttachBook, AttachList, AttachThought, AttachProfile, AttachFusion,
+		AttachPhoto, AttachVideo, AttachGIF, AttachSticker:
 		return true
 	}
 	return false
@@ -232,6 +245,10 @@ var attachmentPreview = map[string]string{
 	AttachThought: "Sent a thought",
 	AttachProfile: "Sent a profile",
 	AttachFusion:  "Sent a Fusion",
+	AttachPhoto:   "Sent a photo",
+	AttachVideo:   "Sent a video",
+	AttachGIF:     "Sent a GIF",
+	AttachSticker: "Sent a sticker",
 }
 
 // previewText is the one-line inbox preview for a message.
@@ -246,6 +263,17 @@ func previewText(body, firstKind string, unsent bool) string {
 		return p
 	}
 	return ""
+}
+
+// plainExcerpt turns a book description (often Google Books HTML) into one
+// short line of plain text.
+func plainExcerpt(s string, n int) string {
+	s = html.UnescapeString(htmlTagRe.ReplaceAllString(s, " "))
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
+	return truncateRunes(s, n)
 }
 
 func truncateRunes(s string, n int) string {
@@ -566,16 +594,21 @@ func (s *MessageService) buildAttachment(ctx context.Context, sender uuid.UUID, 
 		var (
 			title, slug string
 			authors     []string
-			cover       *string
+			cover, desc *string
+			year, pages *int32
+			rating      *float64
 		)
 		err = s.pool.QueryRow(ctx, `
-			SELECT title, COALESCE(slug, ''), COALESCE(authors, '{}'), cover_url FROM books WHERE id = $1
-		`, id).Scan(&title, &slug, &authors, &cover)
+			SELECT title, COALESCE(slug, ''), COALESCE(authors, '{}'), cover_url, description,
+			       EXTRACT(YEAR FROM published_date)::int, page_count, average_rating
+			FROM books WHERE id = $1
+		`, id).Scan(&title, &slug, &authors, &cover, &desc, &year, &pages, &rating)
 		if err != nil {
 			return out, notFoundAs(err, ErrAttachmentUnavailable)
 		}
 		out.refID = id.String()
-		snap = map[string]any{"title": title, "authors": authors, "cover_url": deref(cover), "slug": slug}
+		snap = map[string]any{"title": title, "authors": authors, "cover_url": deref(cover), "slug": slug,
+			"description": plainExcerpt(deref(desc), bookBlurbLen), "year": year, "page_count": pages, "rating": rating}
 
 	case AttachList:
 		id, err := uuid.Parse(refID)
@@ -711,6 +744,37 @@ func (s *MessageService) buildAttachment(ctx context.Context, sender uuid.UUID, 
 			{"username": aUser, "name": aName, "avatar_url": aAvatar},
 			{"username": bUser, "name": bName, "avatar_url": bAvatar},
 		}}
+
+	case AttachPhoto, AttachVideo:
+		id, err := uuid.Parse(refID)
+		if err != nil {
+			return out, ErrAttachmentUnavailable
+		}
+		var (
+			mediaURL, poster          string
+			width, height, durationMs int
+		)
+		// Only the uploader can attach an upload.
+		err = s.pool.QueryRow(ctx, `
+			SELECT url, poster_url, width, height, duration_ms FROM message_media
+			WHERE id = $1 AND user_id = $2 AND kind = $3
+		`, id, sender, a.Kind).Scan(&mediaURL, &poster, &width, &height, &durationMs)
+		if err != nil {
+			return out, notFoundAs(err, ErrAttachmentUnavailable)
+		}
+		out.refID = id.String()
+		snap = map[string]any{"url": mediaURL, "poster_url": poster, "width": width, "height": height, "duration_ms": durationMs}
+
+	case AttachGIF, AttachSticker:
+		if s.giphy == nil {
+			return out, ErrAttachmentUnavailable
+		}
+		it, err := s.giphy.Get(ctx, refID)
+		if err != nil {
+			return out, notFoundAs(err, ErrAttachmentUnavailable)
+		}
+		out.refID = it.ID
+		snap = map[string]any{"url": it.URL, "preview_url": it.PreviewURL, "width": it.Width, "height": it.Height}
 	}
 
 	raw, err := json.Marshal(snap)
@@ -722,7 +786,7 @@ func (s *MessageService) buildAttachment(ctx context.Context, sender uuid.UUID, 
 }
 
 func notFoundAs(err, as error) error {
-	if errors.Is(err, pgx.ErrNoRows) {
+	if errors.Is(err, pgx.ErrNoRows) || errors.Is(err, external.ErrGiphyNotFound) {
 		return as
 	}
 	return err
@@ -733,6 +797,36 @@ func deref(s *string) string {
 		return ""
 	}
 	return *s
+}
+
+// MediaUpload is what the client gets back from an upload: the ref_id to
+// attach, plus the media itself so it can preview before sending.
+type MediaUpload struct {
+	RefID      string `json:"ref_id"`
+	Kind       string `json:"kind"`
+	URL        string `json:"url"`
+	PosterURL  string `json:"poster_url"`
+	Width      int    `json:"width"`
+	Height     int    `json:"height"`
+	DurationMs int    `json:"duration_ms"`
+}
+
+// SaveMedia records an upload so the uploader can attach it to a message.
+func (s *MessageService) SaveMedia(ctx context.Context, userID, kind string, m external.MessageMedia) (MediaUpload, error) {
+	out := MediaUpload{Kind: kind, URL: m.URL, PosterURL: m.PosterURL, Width: m.Width, Height: m.Height, DurationMs: m.DurationMs}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO message_media (user_id, kind, url, poster_url, width, height, duration_ms)
+		VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id::text
+	`, userID, kind, m.URL, m.PosterURL, m.Width, m.Height, m.DurationMs).Scan(&out.RefID)
+	return out, err
+}
+
+// GIFs searches GIPHY for the picker; kind is "gifs" or "stickers".
+func (s *MessageService) GIFs(ctx context.Context, kind, q string, offset int) ([]external.GiphyItem, error) {
+	if s.giphy == nil {
+		return nil, ErrGIFsDisabled
+	}
+	return s.giphy.Search(ctx, kind, q, offset)
 }
 
 // ── Reads ────────────────────────────────────────────────────────────────────
@@ -1035,6 +1129,7 @@ func (s *MessageService) Shared(ctx context.Context, convID, userID, kind string
 		JOIN messages m ON m.id = a.message_id
 		WHERE a.conversation_id = $1 AND m.deleted_at IS NULL
 		  AND ($2::timestamptz IS NULL OR m.created_at > $2)
+		  AND a.kind NOT IN ('gif', 'sticker')
 		GROUP BY a.kind
 	`, convID, cleared)
 	if err != nil {
@@ -1061,7 +1156,7 @@ func (s *MessageService) Shared(ctx context.Context, convID, userID, kind string
 		JOIN messages m ON m.id = a.message_id
 		WHERE a.conversation_id = $1 AND m.deleted_at IS NULL
 		  AND ($2::timestamptz IS NULL OR m.created_at > $2)
-		  AND ($4 = '' OR a.kind = $4)
+		  AND ($4 = '' OR a.kind = $4) AND a.kind NOT IN ('gif', 'sticker')
 		  AND ($5::bigint = 0 OR a.id < $5)
 		ORDER BY a.id DESC LIMIT $6
 	`, convID, cleared, userID, kind, before, pageSize)

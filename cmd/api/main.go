@@ -216,8 +216,8 @@ func main() {
 	recommendationHandler := handler.NewRecommendationHandler(recommendationSvc)
 	recommendationHandler.Queries = queries
 	fusionHandler := handler.NewFusionHandler(recommendationSvc)
-	messageSvc := service.NewMessageService(dbPool, eventSvc)
-	messageHandler := handler.NewMessageHandler(messageSvc, queries, googleBooksClient, isbndbClient)
+	messageSvc := service.NewMessageService(dbPool, eventSvc, external.NewGiphyClient(cfg.GiphyAPIKey))
+	messageHandler := handler.NewMessageHandler(messageSvc, queries, googleBooksClient, isbndbClient, cloudinaryClient)
 	bookHandler.RecommendationService = recommendationSvc
 	cron.StartNightlyCron(dbPool, recommendationSvc, readLinksSvc)
 
@@ -449,6 +449,8 @@ func main() {
 		r.Group(func(r chi.Router) {
 			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
 			r.With(tightLimit(30)).Post("/messages", messageHandler.Send)
+			r.With(tightLimit(20)).Post("/messages/media", messageHandler.UploadMedia)
+			r.With(tightLimit(60)).Get("/messages/gifs", messageHandler.GIFs)
 			r.Delete("/messages/{id}", messageHandler.Unsend)
 			r.Route("/conversations", func(r chi.Router) {
 				r.Get("/", messageHandler.List)

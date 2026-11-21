@@ -71,6 +71,8 @@ type Config struct {
 	CloudinaryAPIKey    string
 	CloudinaryAPISecret string
 
+	GiphyAPIKey string // DM GIFs and stickers. Empty → the GIF picker is off.
+
 	AnthropicAPIKey string
 
 	BraveAPIKey string
@@ -153,6 +155,8 @@ func Load() (*Config, error) {
 		CloudinaryCloudName: getEnv("CLOUDINARY_CLOUD_NAME", getEnv("NEXT_PUBLIC_CLOUDINARY_CLOUD_NAME", "")),
 		CloudinaryAPIKey:    getEnv("CLOUDINARY_API_KEY", ""),
 		CloudinaryAPISecret: getEnv("CLOUDINARY_API_SECRET", ""),
+
+		GiphyAPIKey: getEnv("GIPHY_API_KEY", ""),
 
 		AnthropicAPIKey: getEnv("ANTHROPIC_API_KEY", ""),
 

@@ -385,6 +385,8 @@ Accepting adds a `fusion_joined` activity addressed to the inviter (`target_user
 |--------|------|------|-------|
 | `POST` | `/api/v1/messages` | Required | `{conversation_id \| to: [username ≤5], body ≤2000, attachments: [{kind, ref_id}] ≤10, client_id: uuid}`. 201 `{sent: [Message], failed: [{username, error}]}`. A single `to` returns its error directly. 30/min |
 | `DELETE` | `/api/v1/messages/{id}` | Required | Unsend your own. 204 |
+| `POST` | `/api/v1/messages/media` | Required | multipart `kind=photo\|video`, `file`. Photos ≤15 MB (send JPEG, ≤2048px), videos ≤50 MB (send MP4). 201 `{ref_id, kind, url, poster_url, width, height, duration_ms}`; attach as `{kind, ref_id}`. 413 too big · 503 uploads off. 20/min |
+| `GET` | `/api/v1/messages/gifs?type=gifs\|stickers&q=&offset=` | Required | GIPHY; trending when `q` is empty. `{items: [{id, url, preview_url, width, height}]}` (24 per page). Show "Powered by GIPHY". 503 when off. 60/min |
 | `GET` | `/api/v1/conversations?box=accepted\|request&before=` | Required | `{conversations: [{id, state, muted, them, last_message: {text, from_me, created_at}, unread_count}], next_cursor}` |
 | `GET` | `/api/v1/conversations/badge` | Required | `{unread, requests}` |
 | `GET` | `/api/v1/conversations/with/{username}` | Required | `{conversation_id ("" if none yet), them}`. 403 blocked |
@@ -399,11 +401,15 @@ Accepting adds a `fusion_joined` activity addressed to the inviter (`target_user
 
 | kind | ref_id | snapshot |
 |------|--------|----------|
-| `book` | any book id (normalised to the Paperboxd UUID) | `title, authors, cover_url, slug` |
+| `book` | any book id (normalised to the Paperboxd UUID) | `title, authors, cover_url, slug, description (≤220 chars, plain text; missing on older cards), year, page_count, rating` |
 | `list` | list UUID | `title, owner_username, owner_name, book_count, covers[≤3], is_private` |
 | `thought` | thought UUID | `excerpt, author_username, author_name, rating, book_id, book_title, book_cover_url` |
 | `profile` | user UUID or username (normalised to UUID) | `username, name, avatar_url, is_public` |
 | `fusion` | fusion UUID | `score \| null, readers: [{username, name, avatar_url} ×2]` |
+| `photo` / `video` | `ref_id` from `/messages/media` (yours only) | `url, poster_url (video), width, height, duration_ms (video)` |
+| `gif` / `sticker` | GIPHY id | `url, preview_url, width, height` |
+
+GIFs and stickers don't appear in the Shared tab.
 
 Render cards from `snapshot`; tapping opens the live object, which may since be gone (show "no longer available"). Sharing someone else's list or thought needs their account public; your own private list grants the recipient access. Fusions: only its two readers can send it, and only they can open it.
 

@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/hridyesh/paperboxd-backend/internal/db"
@@ -22,10 +25,11 @@ type MessageHandler struct {
 	queries     *db.Queries
 	googleBooks *external.GoogleBooksClient
 	isbndb      *external.ISBNdbClient
+	cloudinary  *external.CloudinaryClient // nil → photo/video uploads off
 }
 
-func NewMessageHandler(svc *service.MessageService, queries *db.Queries, gb *external.GoogleBooksClient, isbndb *external.ISBNdbClient) *MessageHandler {
-	return &MessageHandler{svc: svc, queries: queries, googleBooks: gb, isbndb: isbndb}
+func NewMessageHandler(svc *service.MessageService, queries *db.Queries, gb *external.GoogleBooksClient, isbndb *external.ISBNdbClient, cloudinary *external.CloudinaryClient) *MessageHandler {
+	return &MessageHandler{svc: svc, queries: queries, googleBooks: gb, isbndb: isbndb, cloudinary: cloudinary}
 }
 
 // writeMessageError maps service errors to responses; anything unknown is a 500.
@@ -193,6 +197,106 @@ func (h *MessageHandler) Send(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	types.WriteJSON(w, http.StatusCreated, res)
+}
+
+// Media size caps. Clients shrink photos and compress video before upload.
+const (
+	maxMessagePhoto = 15 << 20
+	// ponytail: the video is buffered in memory on its way to Cloudinary.
+	// Fine at this size and volume; switch to direct signed uploads if not.
+	maxMessageVideo = 50 << 20
+)
+
+// UploadMedia stores a photo or video for a DM and returns the ref_id to send
+// as {"kind": "photo"|"video", "ref_id": ...}.
+// POST /api/v1/messages/media   multipart: kind=photo|video, file=<bytes>
+func (h *MessageHandler) UploadMedia(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.userID(w, r)
+	if !ok {
+		return
+	}
+	if h.cloudinary == nil {
+		types.WriteError(w, http.StatusServiceUnavailable, types.ErrCodeInternalServer, "Photo and video upload is not configured")
+		return
+	}
+	// A 50 MB video on a phone connection outlasts the server's 15s read/write
+	// timeouts and the router's 30s request context, so this route gets its own.
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(3 * time.Minute))
+	_ = rc.SetWriteDeadline(time.Now().Add(5 * time.Minute))
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 4*time.Minute)
+	defer cancel()
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxMessageVideo+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		types.WriteError(w, http.StatusRequestEntityTooLarge, types.ErrCodeValidation, "That file is too big to send (max 50 MB)")
+		return
+	}
+	defer r.MultipartForm.RemoveAll()
+
+	kind := r.FormValue("kind")
+	limit, resourceType := int64(maxMessagePhoto), "image"
+	switch kind {
+	case service.AttachPhoto:
+	case service.AttachVideo:
+		limit, resourceType = maxMessageVideo, "video"
+	default:
+		types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "kind must be photo or video")
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "Missing file field")
+		return
+	}
+	defer file.Close()
+	if header.Size > limit {
+		types.WriteError(w, http.StatusRequestEntityTooLarge, types.ErrCodeValidation, "That file is too big to send")
+		return
+	}
+	data, err := io.ReadAll(io.LimitReader(file, limit+1))
+	if err != nil || len(data) == 0 || int64(len(data)) > limit {
+		types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "Couldn't read that file")
+		return
+	}
+	if kind == service.AttachPhoto && !strings.HasPrefix(http.DetectContentType(data), "image/") {
+		types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "File must be an image")
+		return
+	}
+
+	media, err := h.cloudinary.UploadMessageMedia(ctx, userID, resourceType, data)
+	if err != nil {
+		slog.Error("messages: upload media", "error", err, "user_id", userID, "kind", kind)
+		types.WriteError(w, http.StatusBadGateway, types.ErrCodeInternalServer, "Couldn't upload that. Try again")
+		return
+	}
+	up, err := h.svc.SaveMedia(ctx, userID, kind, media)
+	if err != nil {
+		writeMessageError(w, err, "save media", userID)
+		return
+	}
+	types.WriteJSON(w, http.StatusCreated, up)
+}
+
+// GIFs searches GIPHY for the picker; trending when q is empty.
+// GET /api/v1/messages/gifs?type=gifs|stickers&q=&offset=
+func (h *MessageHandler) GIFs(w http.ResponseWriter, r *http.Request) {
+	userID, ok := h.userID(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	items, err := h.svc.GIFs(r.Context(), q.Get("type"), strings.TrimSpace(q.Get("q")), int(queryInt64(r, "offset")))
+	if errors.Is(err, service.ErrGIFsDisabled) {
+		types.WriteError(w, http.StatusServiceUnavailable, types.ErrCodeInternalServer, "GIFs are not available right now")
+		return
+	}
+	if err != nil {
+		slog.Warn("messages: gif search", "error", err, "user_id", userID)
+		types.WriteError(w, http.StatusBadGateway, types.ErrCodeInternalServer, "GIFs are not available right now")
+		return
+	}
+	types.WriteJSON(w, http.StatusOK, map[string]any{"items": items})
 }
 
 // Unsend wipes one of the caller's messages.
