@@ -16,15 +16,17 @@ API reference: `MOBILE_API.md` §3.13. Schema: `migrations/000057_messages.up.sq
 - **Reports.** `content_type: "message"` copies the body into the report on the server, so unsending after a report doesn't erase the evidence.
 - **Account deletion.** Everything cascades when the nightly purge hard-deletes the user. Until then, soft-deleted users are filtered out of every read.
 
+## Web
+
+The web has DMs too (`/inbox` in the paperboxd repo). The browser can't read the httpOnly token, so it calls `/api/dm/<path>`, a Next.js route that forwards only `/messages/*` and `/conversations/*` to `/api/v1/*` with the cookie's Bearer token. It polls like the apps. Web sends text, books, photos (downscaled to ≤2048px JPEG in the browser), GIFs and stickers; it renders every attachment kind. It doesn't upload videos: Vercel caps a request body at 4.5 MB, so video needs direct-to-Go uploads first. The privacy line ("stored on our servers, not end-to-end encrypted, deleted with your account") is in `docs/PRIVACY_POLICY.md` §3 and §8 and in the web inbox.
+
 ## Delivery
 
 Delivery is polling only. An open chat polls `GET /conversations/{id}/messages?after=<last id>` about every 4s. The header badge polls `GET /conversations/badge` on foreground and about every 30s.
 
 ## Not built yet
 
-- **Push.** It waits for Paperboxd Pvt Ltd, the Apple Developer Program and Google Play. Device tokens are already registered (`device_tokens`). Push hooks into `MessageService.Send` after commit: notify the recipient unless they muted the conversation, push only the first message of a request, and collapse notifications per conversation. `muted` already exists and only affects the badge today.
-- **Web.** Deliberately app-only for now. The web must not claim DMs exist (site-copy rule).
+- **Push.** It waits for Paperboxd Pvt Ltd, the Apple Developer Program and Google Play. The `device_tokens` table and `POST /api/mobile/users/me/device-token` exist, but no app sends a token yet; update `docs/PRIVACY_POLICY.md` §3 when one does. Push hooks into `MessageService.Send` after commit: notify the recipient unless they muted the conversation, push only the first message of a request, and collapse notifications per conversation. `muted` already exists and only affects the badge today.
 - **Retire the old share.** `POST /books/{id}/share` (`shared_book` activity) has no callers, and the web version sends the wrong field name. Delete it once the apps' "Send" ships.
-- **Privacy policy.** Messages are stored on our servers, are not end-to-end encrypted, and are deleted along with the account. Add this to `docs/PRIVACY_POLICY.md` and the web dialog copy before launch.
 - **Media cleanup.** Unsend and account deletion remove the attachment rows, but the file stays on Cloudinary (and its `message_media` row stays until the account purge), which also keeps the evidence for a report. Uploads that are never sent are never swept. Add a Cloudinary destroy on unsend/purge before the privacy policy promises deletion of media.
 - Groups, reactions, typing indicators, edits and realtime sockets are all out of scope for v1.

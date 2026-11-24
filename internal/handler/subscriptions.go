@@ -34,6 +34,9 @@ type SubscriptionHandler struct {
 }
 
 func NewSubscriptionHandler(pool *pgxpool.Pool, queries *db.Queries, cfg *config.Config, apple *external.AppleVerifier, play *external.PlayStoreClient, events *service.EventService) *SubscriptionHandler {
+	if cfg != nil {
+		plusGrantedEmails = cfg.ScanUnlimitedEmails
+	}
 	return &SubscriptionHandler{Pool: pool, Queries: queries, Config: cfg, Apple: apple, Play: play, EventSvc: events}
 }
 
@@ -76,14 +79,23 @@ func statusOf(sub db.Subscription) PlanStatus {
 	}
 }
 
+// plusGrantedEmails get every Plus feature without a subscription: the
+// SCAN_UNLIMITED_EMAILS allowlist (owner and test accounts), set at startup.
+// ponytail: package-level because the Plus gates don't carry Config; thread
+// it through if the list ever needs to change without a restart.
+var plusGrantedEmails []string
+
 // subscriptionActive is the gate paid features call. Any error reads as not
 // subscribed: a paid Claude call must never go out on a database hiccup.
 func subscriptionActive(ctx context.Context, q *db.Queries, userID uuid.UUID) bool {
-	sub, err := q.GetSubscription(ctx, userID)
-	if err != nil {
+	if sub, err := q.GetSubscription(ctx, userID); err == nil && sub.ExpiresAt.Time.After(time.Now()) {
+		return true
+	}
+	if len(plusGrantedEmails) == 0 {
 		return false
 	}
-	return sub.ExpiresAt.Time.After(time.Now())
+	u, err := q.GetUserByID(ctx, userID)
+	return err == nil && emailListed(plusGrantedEmails, u.Email)
 }
 
 // requirePlus writes 402 and returns false when the caller has no active
@@ -111,6 +123,10 @@ func (h *SubscriptionHandler) Me(w http.ResponseWriter, r *http.Request) {
 	case !errors.Is(err, pgx.ErrNoRows):
 		types.WriteInternalError(w)
 		return
+	}
+	// Allowlisted accounts read as Plus everywhere, so clients unlock too.
+	if !status.Active && subscriptionActive(r.Context(), h.Queries, userID) {
+		status.Active, status.Entitlements = true, entitlements(true)
 	}
 	if remaining, unlimited, err := scanQuota(r.Context(), h.Pool, h.Queries, h.Config, userID); err == nil {
 		status.ScansRemaining, status.ScansUnlimited = remaining, unlimited

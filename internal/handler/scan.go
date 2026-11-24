@@ -159,11 +159,16 @@ type scanBookMeta struct {
 func (h *ScanHandler) isScanUnlimited(email string) bool { return scanAllowlisted(h.Config, email) }
 
 func scanAllowlisted(cfg *config.Config, email string) bool {
+	return cfg != nil && emailListed(cfg.ScanUnlimitedEmails, email)
+}
+
+// emailListed matches an email against a list, ignoring case and spaces.
+func emailListed(list []string, email string) bool {
 	needle := strings.ToLower(strings.TrimSpace(email))
-	if needle == "" || cfg == nil {
+	if needle == "" {
 		return false
 	}
-	for _, allowed := range cfg.ScanUnlimitedEmails {
+	for _, allowed := range list {
 		if strings.ToLower(strings.TrimSpace(allowed)) == needle {
 			return true
 		}

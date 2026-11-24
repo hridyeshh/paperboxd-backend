@@ -35,7 +35,7 @@ type Config struct {
 	RateLimitPerMinute int
 
 	CORSAllowedOrigins []string
-	// ScanUnlimitedEmails are accounts that bypass the scan quota.
+	// ScanUnlimitedEmails are accounts granted every Plus feature, including the scan quota.
 	ScanUnlimitedEmails []string
 
 	InternalSecret string
@@ -136,10 +136,9 @@ func Load() (*Config, error) {
 
 		AllowedGoogleAudiences: getEnvAsStringSlice("GOOGLE_OAUTH_ALLOWED_AUDIENCES", ""),
 
-		// Accounts exempt from the Scan & Know quota. Empty in production
-		// unless deliberately set; this replaces an email hardcoded in
-		// handler/scan.go and is the first seam toward the Plus entitlement
-		// system (a `scan_unlimited` capability).
+		// Accounts that get all of Plus (Jazy, unlimited scans, Smart TBR…)
+		// without a subscription: owner and test accounts. Empty in production
+		// unless deliberately set.
 		ScanUnlimitedEmails:   getEnvAsStringSlice("SCAN_UNLIMITED_EMAILS", ""),
 		AllowedAppleAudiences: getEnvAsStringSlice("APPLE_ALLOWED_AUDIENCES", "com.paperboxd.PaperBoxd"),
 
