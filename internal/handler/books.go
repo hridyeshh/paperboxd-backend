@@ -97,9 +97,9 @@ func (h *BookHandler) Search(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// 1. DB cache. Fuzzy matching means it nearly always returns *something*,
-	// so a hit no longer ends the search: unless the cache already fills the
-	// page with books that actually name the query, external sources are asked
-	// too and merged in (see mergeSearchResults).
+	// so a hit no longer ends the search: unless the cache already has the
+	// exact title or a page of titles starting with the query (enoughFromDB),
+	// external sources are asked too and merged in by match tier.
 	offset := int32((page - 1) * pageSize)
 	limit := int32(pageSize)
 
@@ -121,7 +121,7 @@ func (h *BookHandler) Search(w http.ResponseWriter, r *http.Request) {
 	words := queryWords(query)
 	source := "db"
 	var extItems []types.BookResponse
-	if strong, _ := splitByCoverage(words, dbItems); len(strong) < pageSize {
+	if !enoughFromDB(query, words, dbItems, pageSize) {
 		var extSource string
 		extItems, extSource = h.searchExternal(ctx, query, page, pageSize)
 		switch {
@@ -133,7 +133,7 @@ func (h *BookHandler) Search(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	items := mergeSearchResults(words, dbItems, extItems, pageSize)
+	items := mergeSearchResults(query, words, dbItems, extItems, pageSize)
 	if len(items) == 0 {
 		source = "none"
 	}

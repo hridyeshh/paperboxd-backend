@@ -58,6 +58,18 @@ func TestMergeSearchResults(t *testing.T) {
 			want:  []string{"Deadpool: Bad Blood", "Random Result"},
 		},
 		{
+			name:  "the exact title beats near misses, wherever it came from",
+			query: "the fall",
+			db: []types.BookResponse{
+				book("City of the Falling Sky", "10"),
+				book("Faking the Fall", "11"),
+				book("The Fall of Hyperion", "12", "Dan Simmons"),
+				book("Fallen", "13"),
+			},
+			ext:  []types.BookResponse{book("The Fall: A Novel", "14", "Albert Camus"), book("Rainfall", "15")},
+			want: []string{"The Fall: A Novel", "The Fall of Hyperion", "Faking the Fall", "City of the Falling Sky", "Fallen", "Rainfall"},
+		},
+		{
 			name:  "isbn and author queries count as covering",
 			query: "ellis 3",
 			db:    []types.BookResponse{spidey, cachedIron},
@@ -65,7 +77,7 @@ func TestMergeSearchResults(t *testing.T) {
 		},
 	}
 	for _, c := range cases {
-		got := titles(mergeSearchResults(queryWords(c.query), c.db, c.ext, 20))
+		got := titles(mergeSearchResults(c.query, queryWords(c.query), c.db, c.ext, 20))
 		if len(got) != len(c.want) {
 			t.Fatalf("%s: got %v, want %v", c.name, got, c.want)
 		}
@@ -76,10 +88,28 @@ func TestMergeSearchResults(t *testing.T) {
 		}
 	}
 
-	if got := len(mergeSearchResults(queryWords("x"), []types.BookResponse{spidey, daredevil}, nil, 1)); got != 1 {
+	if got := len(mergeSearchResults("x", queryWords("x"), []types.BookResponse{spidey, daredevil}, nil, 1)); got != 1 {
 		t.Fatalf("page size not applied: %d", got)
 	}
 	if w := queryWords("the comics"); len(w) != 2 {
 		t.Fatalf("all-filler query should keep its words, got %v", w)
+	}
+}
+
+func TestEnoughFromDB(t *testing.T) {
+	near := []types.BookResponse{book("Faking the Fall", "1"), book("Fallen", "2"), book("The Fall of Reach", "3")}
+	if enoughFromDB("the fall", queryWords("the fall"), near, 2) {
+		t.Fatal("near misses alone must not skip external search")
+	}
+	exact := append(near, book("The Fall", "4", "Albert Camus"))
+	if !enoughFromDB("the fall", queryWords("the fall"), exact, 20) {
+		t.Fatal("an exact cached title should answer alone")
+	}
+	prefixes := []types.BookResponse{book("Harry Potter and the Goblet of Fire", "5"), book("Harry Potter and the Chamber of Secrets", "6")}
+	if !enoughFromDB("harry potter", queryWords("harry potter"), prefixes, 2) {
+		t.Fatal("a full page of prefix matches should answer alone")
+	}
+	if !enoughFromDB("978-0-679-72022-5", queryWords("978-0-679-72022-5"), []types.BookResponse{book("The Fall", "9780679720225")}, 20) {
+		t.Fatal("an exact ISBN should answer alone")
 	}
 }
