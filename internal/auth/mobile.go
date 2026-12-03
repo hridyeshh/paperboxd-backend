@@ -21,6 +21,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/hridyesh/paperboxd-backend/internal/db"
+	appMiddleware "github.com/hridyesh/paperboxd-backend/internal/middleware"
 	"github.com/hridyesh/paperboxd-backend/internal/reqctx"
 	"github.com/hridyesh/paperboxd-backend/internal/service"
 	"github.com/hridyesh/paperboxd-backend/internal/token"
@@ -148,9 +149,9 @@ func (m *MobileHandler) MobileLogin(w http.ResponseWriter, r *http.Request) {
 	go func() { _ = m.queries.UpdateUserLastActive(context.Background(), user.ID) }()
 
 	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"token": tok,
+		"token":         tok,
 		"refresh_token": refreshTok,
-		"user":  toMobileUser(user),
+		"user":          toMobileUser(user),
 	})
 }
 
@@ -195,6 +196,7 @@ func (m *MobileHandler) MobileRegister(w http.ResponseWriter, r *http.Request) {
 		PasswordHash:   pgtype.Text{String: hash, Valid: true},
 		Name:           pgtype.Text{},
 		FavoriteGenres: []string{},
+		EmailVerified:  false, // nobody proved the address: the first proof claims the account
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -214,9 +216,9 @@ func (m *MobileHandler) MobileRegister(w http.ResponseWriter, r *http.Request) {
 	}
 
 	types.WriteJSON(w, http.StatusCreated, map[string]any{
-		"token": tok,
+		"token":         tok,
 		"refresh_token": refreshTok,
-		"user":  toMobileUser(user),
+		"user":          toMobileUser(user),
 	})
 }
 
@@ -329,6 +331,12 @@ func (m *MobileHandler) MobileVerifyOTP(w http.ResponseWriter, r *http.Request) 
 		types.WriteInternalError(w)
 		return
 	}
+	// The sign-in proved the email: an account made without that proof becomes this reader's (claim).
+	if user, err = m.claim(r.Context(), user); err != nil {
+		slog.Error("mobile verify otp: claim", "error", err)
+		types.WriteInternalError(w)
+		return
+	}
 
 	tok, refreshTok, err := m.issueMobileSession(r, user.ID)
 	if err != nil {
@@ -340,9 +348,9 @@ func (m *MobileHandler) MobileVerifyOTP(w http.ResponseWriter, r *http.Request) 
 	go func() { _ = m.queries.UpdateUserLastActive(context.Background(), user.ID) }()
 
 	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"token": tok,
+		"token":         tok,
 		"refresh_token": refreshTok,
-		"user":  toMobileUser(user),
+		"user":          toMobileUser(user),
 	})
 }
 
@@ -400,6 +408,7 @@ func (m *MobileHandler) MobileGoogleAuth(w http.ResponseWriter, r *http.Request)
 			PasswordHash:   pgtype.Text{},
 			Name:           pgtype.Text{String: name, Valid: true},
 			FavoriteGenres: []string{},
+			EmailVerified:  true, // Google vouched for it
 		})
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -418,6 +427,12 @@ func (m *MobileHandler) MobileGoogleAuth(w http.ResponseWriter, r *http.Request)
 			}
 		}
 	}
+	// The sign-in proved the email: an account made without that proof becomes this reader's (claim).
+	if user, err = m.claim(r.Context(), user); err != nil {
+		slog.Error("mobile google auth: claim", "error", err)
+		types.WriteInternalError(w)
+		return
+	}
 
 	tok, refreshTok, err := m.issueMobileSession(r, user.ID)
 	if err != nil {
@@ -429,10 +444,10 @@ func (m *MobileHandler) MobileGoogleAuth(w http.ResponseWriter, r *http.Request)
 	go func() { _ = m.queries.UpdateUserLastActive(context.Background(), user.ID) }()
 
 	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"token":       tok,
+		"token":         tok,
 		"refresh_token": refreshTok,
-		"user":        toMobileUser(user),
-		"is_new_user": isNew,
+		"user":          toMobileUser(user),
+		"is_new_user":   isNew,
 	})
 }
 
@@ -504,6 +519,17 @@ func (m *MobileHandler) MobileRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		types.WriteError(w, http.StatusUnauthorized, types.ErrCodeInvalidToken, "Invalid access token")
+		return
+	}
+	// A claimed account, a reset password or a deleted account ends this token too:
+	// without the check it could keep minting itself fresh sessions.
+	if live, err := appMiddleware.SessionLive(r.Context(), m.queries, claims); err != nil || !live {
+		if err != nil {
+			slog.Error("mobile refresh: check session", "error", err)
+			types.WriteInternalError(w)
+			return
+		}
+		types.WriteError(w, http.StatusUnauthorized, types.ErrCodeInvalidToken, "Session has ended; please log in again")
 		return
 	}
 	tok, newRefresh, err := m.issueMobileSession(r, claims.UserID)

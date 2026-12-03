@@ -239,8 +239,12 @@ func main() {
 	// ── Router ─────────────────────────────────────────────────────────────────
 	r := chi.NewRouter()
 
+	// Every authenticated route also checks that the token's session still stands (middleware.SessionLive).
+	authn := appMiddleware.Authenticate(cfg.JWTSecret, queries)
+	optionalAuthn := appMiddleware.OptionalAuthenticate(cfg.JWTSecret, queries)
+
 	// Global middleware
-	r.Use(chimiddleware.RealIP)
+	r.Use(appMiddleware.ClientIP) // the client is X-Forwarded-For's last entry, which Railway's edge appends
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(chimiddleware.Timeout(30 * time.Second))
@@ -270,8 +274,9 @@ func main() {
 		MaxAge:           300,
 	}))
 
-	// Rate limiting: per Bearer token when present, else per IP (see KeyByAuthorizationOrIP).
+	// Rate limiting: per verified Bearer token when present, else per client IP (see KeyByTokenOrIP).
 	// Returns the standard JSON error envelope so mobile + web clients parse 429 uniformly.
+	rateKey := appMiddleware.KeyByTokenOrIP(cfg.JWTSecret)
 	rateLimitHandler := func(w http.ResponseWriter, _ *http.Request) {
 		types.WriteError(w, http.StatusTooManyRequests, types.ErrCodeRateLimited, "Too many requests")
 	}
@@ -280,13 +285,13 @@ func main() {
 	// applies on top of it.
 	tightLimit := func(perMinute int) func(http.Handler) http.Handler {
 		return httprate.Limit(perMinute, time.Minute,
-			httprate.WithKeyFuncs(appMiddleware.KeyByAuthorizationOrIP),
+			httprate.WithKeyFuncs(rateKey),
 			httprate.WithLimitHandler(rateLimitHandler),
 		)
 	}
 	if cfg.RateLimitPerMinute > 0 {
 		r.Use(httprate.Limit(cfg.RateLimitPerMinute, time.Minute,
-			httprate.WithKeyFuncs(appMiddleware.KeyByAuthorizationOrIP),
+			httprate.WithKeyFuncs(rateKey),
 			httprate.WithLimitHandler(rateLimitHandler),
 		))
 	}
@@ -312,7 +317,7 @@ func main() {
 
 	// Authenticated mobile endpoints (Bearer token required).
 	r.Group(func(r chi.Router) {
-		r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+		r.Use(authn)
 		r.Patch("/api/mobile/users/me", mobileAuthHandler.MobileUpdateMe)
 
 		// Push notification token registration. Clients call these on login/token
@@ -331,11 +336,11 @@ func main() {
 		// account exists. The handler enforces that an unauthenticated caller
 		// supplies anon_id and only sends an event service.AllowsAnonymous
 		// permits, so this is open to writes but not to arbitrary ones.
-		r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Post("/events", eventsHandler.Track)
+		r.With(optionalAuthn).Post("/events", eventsHandler.Track)
 
 		// Plus subscriptions: clients link store receipts, stores push renewals.
 		r.Route("/subscriptions", func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 			r.Get("/me", subscriptionHandler.Me)
 			r.With(tightLimit(10)).Post("/apple", subscriptionHandler.LinkApple)
 			r.With(tightLimit(10)).Post("/google", subscriptionHandler.LinkGoogle)
@@ -366,7 +371,7 @@ func main() {
 
 		// Protected routes
 		r.Group(func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 
 			r.Get("/users/me", authHandler.Me)
 			r.Delete("/users/me", userHandler.DeleteMe)
@@ -403,23 +408,23 @@ func main() {
 			r.Get("/by-author", bookHandler.GetByAuthor)
 
 			r.Group(func(r chi.Router) {
-				r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+				r.Use(authn)
 				r.Post("/", bookHandler.Create)
 			})
 
 			r.Route("/{id}", func(r chi.Router) {
 				r.Get("/", bookHandler.GetByID)
 				// OptionalAuthenticate so the block filter sees the viewer.
-				r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/thoughts", thoughtHandler.GetBookThoughts)
-				r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/reviews", bookHandler.GetBookReviews)
+				r.With(optionalAuthn).Get("/thoughts", thoughtHandler.GetBookThoughts)
+				r.With(optionalAuthn).Get("/reviews", bookHandler.GetBookReviews)
 				// Social proof: Paperboxd reader stats, friends, lists. Friends
 				// only when the viewer is signed in.
-				r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/social", bookHandler.GetBookSocial)
+				r.With(optionalAuthn).Get("/social", bookHandler.GetBookSocial)
 				// "Why you'll like this" — the feed's reason engine on one book.
-				r.With(appMiddleware.Authenticate(cfg.JWTSecret)).Get("/fit", bookHandler.GetBookFit)
+				r.With(authn).Get("/fit", bookHandler.GetBookFit)
 
 				r.Group(func(r chi.Router) {
-					r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+					r.Use(authn)
 					r.Post("/like", bookHandler.Like)
 					r.Delete("/like", bookHandler.Unlike)
 					r.Post("/share", bookHandler.ShareBook)
@@ -432,9 +437,9 @@ func main() {
 		// Fusion: one-time invite links and the two-reader story. The preview is
 		// open so the web join page can render for signed-out visitors.
 		r.Route("/fusions", func(r chi.Router) {
-			r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/invites/{token}", fusionHandler.PreviewInvite)
+			r.With(optionalAuthn).Get("/invites/{token}", fusionHandler.PreviewInvite)
 			r.Group(func(r chi.Router) {
-				r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+				r.Use(authn)
 				r.Get("/", fusionHandler.List)
 				r.With(tightLimit(10)).Post("/invites", fusionHandler.CreateInvite)
 				r.Delete("/invites/{token}", fusionHandler.CancelInvite)
@@ -447,7 +452,7 @@ func main() {
 		// Messages (DMs). Delivery is polling for now: clients ask a chat for
 		// ?after=<id> and the badge on foreground. See docs/MESSAGES.md.
 		r.Group(func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 			r.With(tightLimit(30)).Post("/messages", messageHandler.Send)
 			r.With(tightLimit(20)).Post("/messages/media", messageHandler.UploadMedia)
 			r.With(tightLimit(60)).Get("/messages/gifs", messageHandler.GIFs)
@@ -472,7 +477,7 @@ func main() {
 		r.Get("/daily/{slug}", recommendationHandler.GetDailyAtom)
 
 		r.Route("/activities", func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 			r.Get("/me", activitiesHandler.GetUserActivities)
 			r.Get("/following", activitiesHandler.GetFollowingActivities)
 			r.Get("/check-new", activitiesHandler.CheckNewActivities)
@@ -480,7 +485,7 @@ func main() {
 
 		// Standalone list collaborators (frontend uses listId without knowing owner username)
 		r.Group(func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 			r.Post("/lists/{listId}/collaborators", listsHandler.AcceptCollaboration)
 		})
 
@@ -489,14 +494,14 @@ func main() {
 			r.Get("/global", leaderboardHandler.GetGlobalLeaderboard)
 			r.Get("/dimension/{dimension}", leaderboardHandler.GetLeaderboardByDimension)
 			r.Group(func(r chi.Router) {
-				r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+				r.Use(authn)
 				r.Get("/friends", leaderboardHandler.GetFriendsLeaderboard)
 			})
 		})
 
 		// Recommendations — optional auth so expired/missing tokens still get fallback results
 		r.Route("/recommendations", func(r chi.Router) {
-			r.Use(appMiddleware.OptionalAuthenticate(cfg.JWTSecret))
+			r.Use(optionalAuthn)
 			r.Get("/home", recommendationHandler.GetHomeRecommendations)
 			r.Get("/similar/{bookId}", recommendationHandler.GetSimilarBooks)
 			r.Post("/feedback", recommendationHandler.PostFeedback)
@@ -507,22 +512,22 @@ func main() {
 		})
 
 		// Vibe / semantic search — no auth required, personalised when logged in
-		r.With(tightLimit(20), appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Post("/search/vibe", bookHandler.VibeSearch)
+		r.With(tightLimit(20), optionalAuthn).Post("/search/vibe", bookHandler.VibeSearch)
 		// Personalised, conversational search. Same limit as vibe: both embed
 		// the query on every call.
-		r.With(tightLimit(20), appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Post("/search", bookHandler.PersonalisedSearch)
+		r.With(tightLimit(20), optionalAuthn).Post("/search", bookHandler.PersonalisedSearch)
 		// Jazy concierge: search with a voice, and permission to ask one
 		// question first. Tighter limit: every deck is a Claude completion.
 		// Plus-only — the handler returns 402 without an active subscription.
-		r.With(tightLimit(10), appMiddleware.Authenticate(cfg.JWTSecret)).Post("/jazy", bookHandler.Concierge)
+		r.With(tightLimit(10), authn).Post("/jazy", bookHandler.Concierge)
 		// Context presets: a situation instead of a sentence. Same pipeline as
 		// /search, so the preset constraints and taste ranking both apply.
 		r.Get("/search/contexts", recommendationHandler.GetContextPresets)
-		r.With(tightLimit(20), appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Post("/search/context", recommendationHandler.ContextDiscovery)
+		r.With(tightLimit(20), optionalAuthn).Post("/search/context", recommendationHandler.ContextDiscovery)
 
 		// Scan & Know
 		r.Group(func(r chi.Router) {
-			r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+			r.Use(authn)
 			// Every scan is a paid Claude completion; the quota is the real
 			// limit, this stops a loop burning it in seconds.
 			r.With(tightLimit(10)).Post("/scan/analyze", scanHandler.Analyze)
@@ -550,14 +555,14 @@ func main() {
 		// Users
 		r.Route("/users", func(r chi.Router) {
 			r.Get("/search", userHandler.Search)
-			r.With(appMiddleware.Authenticate(cfg.JWTSecret)).Get("/suggested", userHandler.Suggested)
+			r.With(authn).Get("/suggested", userHandler.Suggested)
 
 			r.Route("/{username}", func(r chi.Router) {
 				// Identify the viewer, then refuse every GET under a private
 				// profile unless they are the owner or an approved follower.
 				// Mounted on the subtree so routes added later inherit it; the
 				// bare profile GET is allowed through and redacts itself.
-				r.Use(appMiddleware.OptionalAuthenticate(cfg.JWTSecret))
+				r.Use(optionalAuthn)
 				r.Use(appMiddleware.RequireProfileAccess(queries))
 
 				// Public routes
@@ -577,7 +582,7 @@ func main() {
 
 				// Favorites (auth-protected)
 				r.Group(func(r chi.Router) {
-					r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+					r.Use(authn)
 					r.Post("/favorites", favoritesHandler.AddToFavorites)
 					r.Put("/favorites/reorder", favoritesHandler.ReorderFavorites)
 					r.Delete("/favorites/{bookId}", favoritesHandler.RemoveFromFavorites)
@@ -585,7 +590,7 @@ func main() {
 
 				// Auth-protected user routes
 				r.Group(func(r chi.Router) {
-					r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+					r.Use(authn)
 					r.Put("/", userHandler.Update)
 					r.Patch("/", userHandler.Update)
 					r.Post("/follow", userHandler.Follow)
@@ -598,16 +603,16 @@ func main() {
 				// clause sees the requester and surfaces their own private thoughts
 				// (and 404s strangers correctly via the IsPrivate check in the
 				// single-thought handler).
-				r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/thoughts", thoughtHandler.GetUserThoughts)
+				r.With(optionalAuthn).Get("/thoughts", thoughtHandler.GetUserThoughts)
 				r.Group(func(r chi.Router) {
-					r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+					r.Use(authn)
 					r.Post("/thoughts", thoughtHandler.CreateThought)
 				})
 				r.Route("/thoughts/{thoughtId}", func(r chi.Router) {
-					r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/", thoughtHandler.GetThought)
-					r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/thread", thoughtHandler.GetThoughtThread)
+					r.With(optionalAuthn).Get("/", thoughtHandler.GetThought)
+					r.With(optionalAuthn).Get("/thread", thoughtHandler.GetThoughtThread)
 					r.Group(func(r chi.Router) {
-						r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+						r.Use(authn)
 						r.Put("/", thoughtHandler.UpdateThought)
 						r.Delete("/", thoughtHandler.DeleteThought)
 						r.Post("/like", thoughtHandler.LikeThought)
@@ -618,15 +623,15 @@ func main() {
 				})
 
 				// Lists routes (optional JWT: own private lists + saved lists when cookie is forwarded)
-				r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/lists", listsHandler.GetUserLists)
+				r.With(optionalAuthn).Get("/lists", listsHandler.GetUserLists)
 				r.Group(func(r chi.Router) {
-					r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+					r.Use(authn)
 					r.Post("/lists", listsHandler.CreateList)
 				})
 				r.Route("/lists/{listId}", func(r chi.Router) {
-					r.With(appMiddleware.OptionalAuthenticate(cfg.JWTSecret)).Get("/", listsHandler.GetListDetails)
+					r.With(optionalAuthn).Get("/", listsHandler.GetListDetails)
 					r.Group(func(r chi.Router) {
-						r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+						r.Use(authn)
 						r.Put("/", listsHandler.UpdateList)
 						r.Delete("/", listsHandler.DeleteList)
 						r.Post("/books", listsHandler.AddBookToList)
@@ -644,12 +649,12 @@ func main() {
 				r.Route("/bookshelf", func(r chi.Router) {
 					r.Get("/", userHandler.GetBookshelf)
 					r.Group(func(r chi.Router) {
-						r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+						r.Use(authn)
 						r.Post("/", userHandler.AddToBookshelf)
 					})
 					r.Route("/{bookId}", func(r chi.Router) {
 						r.Group(func(r chi.Router) {
-							r.Use(appMiddleware.Authenticate(cfg.JWTSecret))
+							r.Use(authn)
 							r.Get("/status", userHandler.GetBookStatus)
 							r.Get("/progress", userHandler.GetReadingProgress)
 							r.Delete("/", userHandler.RemoveFromBookshelf)

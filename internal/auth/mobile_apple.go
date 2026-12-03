@@ -187,7 +187,12 @@ func (m *MobileHandler) MobileAppleAuth(w http.ResponseWriter, r *http.Request) 
 				"Could not match Apple sign-in to an account. Sign in with your email once to re-link Apple.")
 			return
 		}
-		user, isNew, err = m.resolveAppleUserByEmail(r.Context(), email, sub, req.Name)
+		user, isNew, err = m.resolveAppleUserByEmail(r.Context(), email, sub, req.Name, claims.EmailVerified)
+		if errors.Is(err, errAppleEmailUnproved) {
+			types.WriteError(w, http.StatusUnauthorized, types.ErrCodeUnauthorized,
+				"Could not match Apple sign-in to an account. Sign in with your email once to re-link Apple.")
+			return
+		}
 		if err != nil {
 			slog.Error("mobile apple auth: resolve by email", "error", err)
 			types.WriteInternalError(w)
@@ -205,26 +210,44 @@ func (m *MobileHandler) MobileAppleAuth(w http.ResponseWriter, r *http.Request) 
 	go func() { _ = m.queries.UpdateUserLastActive(context.Background(), user.ID) }()
 
 	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"token":       tok,
+		"token":         tok,
 		"refresh_token": refreshTok,
-		"user":        toMobileUser(user),
-		"is_new_user": isNew,
+		"user":          toMobileUser(user),
+		"is_new_user":   isNew,
 	})
+}
+
+// errAppleEmailUnproved: Apple didn't vouch for the email (Sign in with Apple at
+// Work & School may not), so it can't pick an existing account to sign in to.
+var errAppleEmailUnproved = errors.New("apple email not verified")
+
+// linkApple signs a first-time Apple authorization in to the account that already
+// has its email, and stores the Apple subject on it. Only an email Apple vouches
+// for may do that, and doing it claims an account made without proof.
+func (m *MobileHandler) linkApple(ctx context.Context, u db.User, appleID pgtype.Text, emailVerified bool) (db.User, bool, error) {
+	if !emailVerified {
+		return db.User{}, false, errAppleEmailUnproved
+	}
+	u, err := m.claim(ctx, u)
+	if err != nil {
+		return db.User{}, false, err
+	}
+	if err := m.queries.LinkAppleUserID(ctx, db.LinkAppleUserIDParams{ID: u.ID, AppleUserID: appleID}); err != nil {
+		return db.User{}, false, fmt.Errorf("link apple id to existing user: %w", err)
+	}
+	return u, false, nil
 }
 
 // resolveAppleUserByEmail handles a first-time Apple authorization: link the
 // Apple subject to an existing account with this email, or create a new account
 // and store the subject on it. Returns the user and whether it was newly created.
-func (m *MobileHandler) resolveAppleUserByEmail(ctx context.Context, email, sub, rawName string) (db.User, bool, error) {
+func (m *MobileHandler) resolveAppleUserByEmail(ctx context.Context, email, sub, rawName string, emailVerified bool) (db.User, bool, error) {
 	appleID := pgtype.Text{String: sub, Valid: true}
 
 	existing, err := m.queries.GetUserByEmail(ctx, email)
 	if err == nil {
 		// Account already exists (Google/password/prior Apple) — link, don't duplicate.
-		if linkErr := m.queries.LinkAppleUserID(ctx, db.LinkAppleUserIDParams{ID: existing.ID, AppleUserID: appleID}); linkErr != nil {
-			return db.User{}, false, fmt.Errorf("link apple id to existing user: %w", linkErr)
-		}
-		return existing, false, nil
+		return m.linkApple(ctx, existing, appleID, emailVerified)
 	}
 	if !errors.Is(err, pgx.ErrNoRows) {
 		return db.User{}, false, fmt.Errorf("get user by email: %w", err)
@@ -244,6 +267,7 @@ func (m *MobileHandler) resolveAppleUserByEmail(ctx context.Context, email, sub,
 		PasswordHash:   pgtype.Text{},
 		Name:           pgtype.Text{String: name, Valid: true},
 		FavoriteGenres: []string{},
+		EmailVerified:  emailVerified,
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -252,10 +276,7 @@ func (m *MobileHandler) resolveAppleUserByEmail(ctx context.Context, email, sub,
 			if getErr != nil {
 				return db.User{}, false, fmt.Errorf("retry get after race: %w", getErr)
 			}
-			if linkErr := m.queries.LinkAppleUserID(ctx, db.LinkAppleUserIDParams{ID: raced.ID, AppleUserID: appleID}); linkErr != nil {
-				return db.User{}, false, fmt.Errorf("link apple id after race: %w", linkErr)
-			}
-			return raced, false, nil
+			return m.linkApple(ctx, raced, appleID, emailVerified)
 		}
 		return db.User{}, false, fmt.Errorf("create user: %w", err)
 	}

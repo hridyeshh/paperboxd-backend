@@ -124,6 +124,25 @@ type Bookshelf struct {
 	ReviewEdited        bool               `json:"review_edited"`
 }
 
+type Conversation struct {
+	ID            uuid.UUID          `json:"id"`
+	UserA         uuid.UUID          `json:"user_a"`
+	UserB         uuid.UUID          `json:"user_b"`
+	CreatedBy     uuid.UUID          `json:"created_by"`
+	CreatedAt     pgtype.Timestamptz `json:"created_at"`
+	LastMessageID pgtype.Int8        `json:"last_message_id"`
+	LastMessageAt pgtype.Timestamptz `json:"last_message_at"`
+}
+
+type ConversationMember struct {
+	ConversationID    uuid.UUID          `json:"conversation_id"`
+	UserID            uuid.UUID          `json:"user_id"`
+	State             string             `json:"state"`
+	LastReadMessageID int64              `json:"last_read_message_id"`
+	Muted             bool               `json:"muted"`
+	ClearedAt         pgtype.Timestamptz `json:"cleared_at"`
+}
+
 type DailyAtom struct {
 	ID          uuid.UUID          `json:"id"`
 	Slug        string             `json:"slug"`
@@ -266,6 +285,38 @@ type ListBook struct {
 	BookID       uuid.UUID        `json:"book_id"`
 	AddedAt      pgtype.Timestamp `json:"added_at"`
 	DisplayOrder int32            `json:"display_order"`
+}
+
+type Message struct {
+	ID             int64              `json:"id"`
+	ConversationID uuid.UUID          `json:"conversation_id"`
+	SenderID       uuid.UUID          `json:"sender_id"`
+	Body           string             `json:"body"`
+	ClientID       pgtype.UUID        `json:"client_id"`
+	CreatedAt      pgtype.Timestamptz `json:"created_at"`
+	DeletedAt      pgtype.Timestamptz `json:"deleted_at"`
+}
+
+type MessageAttachment struct {
+	ID             int64     `json:"id"`
+	MessageID      int64     `json:"message_id"`
+	ConversationID uuid.UUID `json:"conversation_id"`
+	Kind           string    `json:"kind"`
+	RefID          string    `json:"ref_id"`
+	Snapshot       []byte    `json:"snapshot"`
+	Position       int16     `json:"position"`
+}
+
+type MessageMedium struct {
+	ID         uuid.UUID          `json:"id"`
+	UserID     uuid.UUID          `json:"user_id"`
+	Kind       string             `json:"kind"`
+	Url        string             `json:"url"`
+	PosterUrl  string             `json:"poster_url"`
+	Width      int32              `json:"width"`
+	Height     int32              `json:"height"`
+	DurationMs int32              `json:"duration_ms"`
+	CreatedAt  pgtype.Timestamptz `json:"created_at"`
 }
 
 type Newsletter struct {
@@ -468,6 +519,8 @@ type User struct {
 	ScanUsesRemaining      int32              `json:"scan_uses_remaining"`
 	AppleUserID            pgtype.Text        `json:"apple_user_id"`
 	ScanPeriod             pgtype.Date        `json:"scan_period"`
+	EmailVerified          bool               `json:"email_verified"`
+	SessionsValidAfter     pgtype.Timestamptz `json:"sessions_valid_after"`
 }
 
 type UserAuthorsRead struct {

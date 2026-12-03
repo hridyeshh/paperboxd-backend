@@ -12,13 +12,41 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimUnverifiedUser = `-- name: ClaimUnverifiedUser :one
+WITH claimed AS (
+    UPDATE users u
+    SET email_verified = true, password_hash = NULL, sessions_valid_after = $1, updated_at = NOW()
+    WHERE u.id = $2 AND NOT u.email_verified AND u.deleted_at IS NULL
+    RETURNING u.id
+), revoked AS (
+    UPDATE refresh_tokens rt SET revoked_at = NOW()
+    WHERE rt.user_id IN (SELECT c.id FROM claimed c) AND rt.revoked_at IS NULL
+)
+SELECT c.id FROM claimed c
+`
+
+type ClaimUnverifiedUserParams struct {
+	SessionsValidAfter pgtype.Timestamptz `json:"sessions_valid_after"`
+	ID                 uuid.UUID          `json:"id"`
+}
+
+// The email's owner proved it (an emailed code, Google, Apple) on an account made without proof: the password whoever
+// made it chose goes, every refresh token is revoked and every access token issued before sessions_valid_after stops
+// working, in one statement. No row: already proved (or gone).
+func (q *Queries) ClaimUnverifiedUser(ctx context.Context, arg ClaimUnverifiedUserParams) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, claimUnverifiedUser, arg.SessionsValidAfter, arg.ID)
+	var id uuid.UUID
+	err := row.Scan(&id)
+	return id, err
+}
+
 const createUser = `-- name: CreateUser :one
 INSERT INTO users (
-    username, email, password_hash, name, favorite_genres
+    username, email, password_hash, name, favorite_genres, email_verified
 ) VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5, $6
 )
-RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period
+RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after
 `
 
 type CreateUserParams struct {
@@ -27,8 +55,10 @@ type CreateUserParams struct {
 	PasswordHash   pgtype.Text `json:"password_hash"`
 	Name           pgtype.Text `json:"name"`
 	FavoriteGenres []string    `json:"favorite_genres"`
+	EmailVerified  bool        `json:"email_verified"`
 }
 
+// email_verified: the owner proved the address (Google, Apple, an emailed code). A bare email and password is false.
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, error) {
 	row := q.db.QueryRow(ctx, createUser,
 		arg.Username,
@@ -36,6 +66,7 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		arg.PasswordHash,
 		arg.Name,
 		arg.FavoriteGenres,
+		arg.EmailVerified,
 	)
 	var i User
 	err := row.Scan(
@@ -83,6 +114,8 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) (User, e
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
@@ -178,8 +211,26 @@ func (q *Queries) GetPopularReaders(ctx context.Context, limit int32) ([]GetPopu
 	return items, nil
 }
 
+const getSessionState = `-- name: GetSessionState :one
+SELECT sessions_valid_after, (deleted_at IS NOT NULL)::boolean AS deleted FROM users WHERE id = $1
+`
+
+type GetSessionStateRow struct {
+	SessionsValidAfter pgtype.Timestamptz `json:"sessions_valid_after"`
+	Deleted            bool               `json:"deleted"`
+}
+
+// What the auth middleware checks on every request: the account still stands, and when its sessions were last cut off.
+// A deleted account's tokens stop at once, not at the 30-day purge.
+func (q *Queries) GetSessionState(ctx context.Context, id uuid.UUID) (GetSessionStateRow, error) {
+	row := q.db.QueryRow(ctx, getSessionState, id)
+	var i GetSessionStateRow
+	err := row.Scan(&i.SessionsValidAfter, &i.Deleted)
+	return i, err
+}
+
 const getUserByAppleUserID = `-- name: GetUserByAppleUserID :one
-SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period FROM users
+SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after FROM users
 WHERE apple_user_id = $1 AND deleted_at IS NULL
 `
 
@@ -231,12 +282,14 @@ func (q *Queries) GetUserByAppleUserID(ctx context.Context, appleUserID pgtype.T
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
 
 const getUserByEmail = `-- name: GetUserByEmail :one
-SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period FROM users
+SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after FROM users
 WHERE email = $1 AND deleted_at IS NULL
 `
 
@@ -288,12 +341,14 @@ func (q *Queries) GetUserByEmail(ctx context.Context, email string) (User, error
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
 
 const getUserByID = `-- name: GetUserByID :one
-SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period FROM users
+SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after FROM users
 WHERE id = $1 AND deleted_at IS NULL
 `
 
@@ -345,12 +400,14 @@ func (q *Queries) GetUserByID(ctx context.Context, id uuid.UUID) (User, error) {
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
 
 const getUserByUsername = `-- name: GetUserByUsername :one
-SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period FROM users
+SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after FROM users
 WHERE username = $1 AND deleted_at IS NULL
 `
 
@@ -402,6 +459,8 @@ func (q *Queries) GetUserByUsername(ctx context.Context, username string) (User,
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
@@ -483,7 +542,7 @@ func (q *Queries) RecordAccountDeletion(ctx context.Context, arg RecordAccountDe
 }
 
 const searchUsers = `-- name: SearchUsers :many
-SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period FROM users
+SELECT id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after FROM users
 WHERE (username ILIKE '%' || $1 || '%'
    OR name ILIKE '%' || $1 || '%')
    AND deleted_at IS NULL
@@ -551,6 +610,8 @@ func (q *Queries) SearchUsers(ctx context.Context, arg SearchUsersParams) ([]Use
 			&i.ScanUsesRemaining,
 			&i.AppleUserID,
 			&i.ScanPeriod,
+			&i.EmailVerified,
+			&i.SessionsValidAfter,
 		); err != nil {
 			return nil, err
 		}
@@ -565,7 +626,7 @@ func (q *Queries) SearchUsers(ctx context.Context, arg SearchUsersParams) ([]Use
 const setUserVisibility = `-- name: SetUserVisibility :one
 UPDATE users SET is_public = $2, updated_at = NOW()
 WHERE id = $1
-RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period
+RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after
 `
 
 type SetUserVisibilityParams struct {
@@ -621,6 +682,8 @@ func (q *Queries) SetUserVisibility(ctx context.Context, arg SetUserVisibilityPa
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
@@ -785,7 +848,7 @@ UPDATE users SET
     banner_url = COALESCE($9, banner_url),
     updated_at = NOW()
 WHERE id = $1
-RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period
+RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after
 `
 
 type UpdateUserParams struct {
@@ -858,6 +921,8 @@ func (q *Queries) UpdateUser(ctx context.Context, arg UpdateUserParams) (User, e
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
@@ -865,7 +930,7 @@ func (q *Queries) UpdateUser(ctx context.Context, arg UpdateUserParams) (User, e
 const updateUserGenres = `-- name: UpdateUserGenres :one
 UPDATE users SET favorite_genres = $2, updated_at = NOW()
 WHERE id = $1
-RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period
+RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after
 `
 
 type UpdateUserGenresParams struct {
@@ -921,6 +986,8 @@ func (q *Queries) UpdateUserGenres(ctx context.Context, arg UpdateUserGenresPara
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }
@@ -939,7 +1006,7 @@ func (q *Queries) UpdateUserLastActive(ctx context.Context, id uuid.UUID) error 
 const updateUsername = `-- name: UpdateUsername :one
 UPDATE users SET username = $2, onboarding_completed = true, updated_at = NOW()
 WHERE id = $1
-RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period
+RETURNING id, username, email, password_hash, name, avatar_url, bio, pronouns, is_public, favorite_genres, settings, followers_count, following_count, books_read_count, created_at, updated_at, last_active, deleted_at, mongo_id, birthday, gender, links, total_pages_read, favorites_count, lists_count, thoughts_count, reading_goal_year, reading_goal_target, reading_goal_current, total_xp, level, current_streak, longest_streak, last_activity_date, show_on_leaderboard, referral_code, referred_by, referral_count, referral_rewards_claimed, onboarding_completed, banner_url, scan_uses_remaining, apple_user_id, scan_period, email_verified, sessions_valid_after
 `
 
 type UpdateUsernameParams struct {
@@ -995,6 +1062,8 @@ func (q *Queries) UpdateUsername(ctx context.Context, arg UpdateUsernameParams) 
 		&i.ScanUsesRemaining,
 		&i.AppleUserID,
 		&i.ScanPeriod,
+		&i.EmailVerified,
+		&i.SessionsValidAfter,
 	)
 	return i, err
 }

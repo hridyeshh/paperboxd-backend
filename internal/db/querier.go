@@ -47,6 +47,10 @@ type Querier interface {
 	CheckThoughtOwnership(ctx context.Context, id uuid.UUID) (uuid.UUID, error)
 	CheckThoughtReposted(ctx context.Context, arg CheckThoughtRepostedParams) (bool, error)
 	CheckUserLikedBook(ctx context.Context, arg CheckUserLikedBookParams) (bool, error)
+	// The email's owner proved it (an emailed code, Google, Apple) on an account made without proof: the password whoever
+	// made it chose goes, every refresh token is revoked and every access token issued before sessions_valid_after stops
+	// working, in one statement. No row: already proved (or gone).
+	ClaimUnverifiedUser(ctx context.Context, arg ClaimUnverifiedUserParams) (uuid.UUID, error)
 	// Sliding window: deletes books whose last_accessed_at is older than 15 days
 	// and that no user-owned row points at. Every table below either CASCADEs
 	// (bookshelf, likes, favorites, list_books, reading_log) or SET NULLs
@@ -92,6 +96,7 @@ type Querier interface {
 	CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error)
 	CreateReport(ctx context.Context, arg CreateReportParams) (Report, error)
 	CreateThought(ctx context.Context, arg CreateThoughtParams) (Thought, error)
+	// email_verified: the owner proved the address (Google, Apple, an emailed code). A bare email and password is false.
 	CreateUser(ctx context.Context, arg CreateUserParams) (User, error)
 	DecrementUserFavoritesCount(ctx context.Context, id uuid.UUID) error
 	DecrementUserListsCount(ctx context.Context, id uuid.UUID) error
@@ -205,6 +210,9 @@ type Querier interface {
 	GetRisingBooks(ctx context.Context, limit int32) ([]GetRisingBooksRow, error)
 	// Right Now: the public list saved by the most readers this week.
 	GetRisingList(ctx context.Context) (GetRisingListRow, error)
+	// What the auth middleware checks on every request: the account still stands, and when its sessions were last cut off.
+	// A deleted account's tokens stop at once, not at the 30-day purge.
+	GetSessionState(ctx context.Context, id uuid.UUID) (GetSessionStateRow, error)
 	GetSubscription(ctx context.Context, userID uuid.UUID) (Subscription, error)
 	GetThoughtByID(ctx context.Context, id uuid.UUID) (Thought, error)
 	GetThoughtEmbeddingsForUser(ctx context.Context, userID uuid.UUID) ([]GetThoughtEmbeddingsForUserRow, error)
@@ -362,6 +370,8 @@ type Querier interface {
 	UpdateUser(ctx context.Context, arg UpdateUserParams) (User, error)
 	UpdateUserGenres(ctx context.Context, arg UpdateUserGenresParams) (User, error)
 	UpdateUserLastActive(ctx context.Context, id uuid.UUID) error
+	// Only a reset link calls this: it proves the email, and every access token issued before sessions_valid_after stops
+	// working.
 	UpdateUserPasswordByID(ctx context.Context, arg UpdateUserPasswordByIDParams) error
 	// ============================================================================
 	// STREAK MANAGEMENT

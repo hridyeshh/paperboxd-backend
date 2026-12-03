@@ -164,16 +164,19 @@ func (q *Queries) UpdateRefreshTokenLastUsed(ctx context.Context, id uuid.UUID) 
 
 const updateUserPasswordByID = `-- name: UpdateUserPasswordByID :exec
 UPDATE users
-SET password_hash = $2, updated_at = NOW()
+SET password_hash = $2, email_verified = true, sessions_valid_after = $3, updated_at = NOW()
 WHERE id = $1 AND deleted_at IS NULL
 `
 
 type UpdateUserPasswordByIDParams struct {
-	ID           uuid.UUID   `json:"id"`
-	PasswordHash pgtype.Text `json:"password_hash"`
+	ID                 uuid.UUID          `json:"id"`
+	PasswordHash       pgtype.Text        `json:"password_hash"`
+	SessionsValidAfter pgtype.Timestamptz `json:"sessions_valid_after"`
 }
 
+// Only a reset link calls this: it proves the email, and every access token issued before sessions_valid_after stops
+// working.
 func (q *Queries) UpdateUserPasswordByID(ctx context.Context, arg UpdateUserPasswordByIDParams) error {
-	_, err := q.db.Exec(ctx, updateUserPasswordByID, arg.ID, arg.PasswordHash)
+	_, err := q.db.Exec(ctx, updateUserPasswordByID, arg.ID, arg.PasswordHash, arg.SessionsValidAfter)
 	return err
 }

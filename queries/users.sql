@@ -11,12 +11,33 @@ SELECT * FROM users
 WHERE email = $1 AND deleted_at IS NULL;
 
 -- name: CreateUser :one
+-- email_verified: the owner proved the address (Google, Apple, an emailed code). A bare email and password is false.
 INSERT INTO users (
-    username, email, password_hash, name, favorite_genres
+    username, email, password_hash, name, favorite_genres, email_verified
 ) VALUES (
-    $1, $2, $3, $4, $5
+    $1, $2, $3, $4, $5, $6
 )
 RETURNING *;
+
+-- name: ClaimUnverifiedUser :one
+-- The email's owner proved it (an emailed code, Google, Apple) on an account made without proof: the password whoever
+-- made it chose goes, every refresh token is revoked and every access token issued before sessions_valid_after stops
+-- working, in one statement. No row: already proved (or gone).
+WITH claimed AS (
+    UPDATE users u
+    SET email_verified = true, password_hash = NULL, sessions_valid_after = @sessions_valid_after, updated_at = NOW()
+    WHERE u.id = @id AND NOT u.email_verified AND u.deleted_at IS NULL
+    RETURNING u.id
+), revoked AS (
+    UPDATE refresh_tokens rt SET revoked_at = NOW()
+    WHERE rt.user_id IN (SELECT c.id FROM claimed c) AND rt.revoked_at IS NULL
+)
+SELECT c.id FROM claimed c;
+
+-- name: GetSessionState :one
+-- What the auth middleware checks on every request: the account still stands, and when its sessions were last cut off.
+-- A deleted account's tokens stop at once, not at the 30-day purge.
+SELECT sessions_valid_after, (deleted_at IS NOT NULL)::boolean AS deleted FROM users WHERE id = $1;
 
 -- name: GetUserByAppleUserID :one
 SELECT * FROM users

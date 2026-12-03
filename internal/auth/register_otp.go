@@ -28,8 +28,9 @@ type registerMetadata struct {
 
 // SendRegistrationOTP handles POST /api/v1/auth/register/send-otp.
 // Validates registration data, checks uniqueness, hashes the password, then
-// stores the data + a hashed OTP in otp_codes. Returns the plaintext code so
-// the Next.js proxy can email it via Resend without Resend config in Go.
+// stores the data + a hashed OTP in otp_codes and emails the code. The code
+// travels only in that email: this route is public, and a code in the reply let
+// anyone register an address they don't own.
 func (h *Handler) SendRegistrationOTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Name         string `json:"name"`
@@ -124,12 +125,12 @@ func (h *Handler) SendRegistrationOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"sent":  true,
-		"code":  code,
-		"email": req.Email,
-		"name":  req.Name,
-	})
+	if err := h.mailer.SendOTP(r.Context(), req.Email, code); err != nil {
+		slog.Error("register otp: mailer", "error", err)
+		types.WriteError(w, http.StatusServiceUnavailable, types.ErrCodeInternalServer, "We couldn't send the code. Try again in a minute.")
+		return
+	}
+	types.WriteJSON(w, http.StatusOK, map[string]any{"sent": true, "email": req.Email})
 }
 
 // VerifyRegistrationOTP handles POST /api/v1/auth/register/verify-otp.
@@ -196,6 +197,7 @@ func (h *Handler) VerifyRegistrationOTP(w http.ResponseWriter, r *http.Request) 
 		PasswordHash:   pgtype.Text{String: meta.PasswordHash, Valid: true},
 		Name:           pgtype.Text{String: meta.Name, Valid: meta.Name != ""},
 		FavoriteGenres: []string{},
+		EmailVerified:  true, // the emailed code proved it
 	})
 	if err != nil {
 		if isUniqueViolation(err) {

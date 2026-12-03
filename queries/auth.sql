@@ -43,6 +43,8 @@ SET used_at = NOW()
 WHERE id = $1;
 
 -- name: UpdateUserPasswordByID :exec
+-- Only a reset link calls this: it proves the email, and every access token issued before sessions_valid_after stops
+-- working.
 UPDATE users
-SET password_hash = $2, updated_at = NOW()
+SET password_hash = $2, email_verified = true, sessions_valid_after = $3, updated_at = NOW()
 WHERE id = $1 AND deleted_at IS NULL;

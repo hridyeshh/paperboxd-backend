@@ -18,10 +18,14 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+// otpSentResponse is SendOTP's reply to every well-formed request, account or
+// not. It carries no code (that travels only in the email), no username and no
+// name: this route is public, and a code in the reply let anyone sign in as anyone.
+var otpSentResponse = map[string]any{"message": "If an account exists for that email, a code has been sent."}
+
 // SendOTP handles POST /api/v1/auth/otp/send.
-// Generates a 6-digit OTP, stores its SHA-256 hash, and returns the plaintext
-// code to the Next.js proxy so it can deliver it via Resend. Always returns 200
-// to avoid leaking whether an account exists; code is only present when found.
+// Generates a 6-digit OTP, stores its SHA-256 hash and emails the code. The reply
+// is always the same 200, so it never says whether an account exists.
 func (h *Handler) SendOTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Email string `json:"email"`
@@ -40,8 +44,7 @@ func (h *Handler) SendOTP(w http.ResponseWriter, r *http.Request) {
 	user, err := h.queries.GetUserByEmail(r.Context(), email)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			// Don't reveal whether the account exists.
-			types.WriteJSON(w, http.StatusOK, map[string]any{"sent": false})
+			types.WriteJSON(w, http.StatusOK, otpSentResponse) // the same reply as a hit
 			return
 		}
 		slog.Error("send otp: get user", "error", err)
@@ -73,18 +76,11 @@ func (h *Handler) SendOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	name := ""
-	if user.Name.Valid {
-		name = user.Name.String
+	if err := h.mailer.SendOTP(r.Context(), user.Email, code); err != nil {
+		// Not surfaced: the reply must not differ between an account and none.
+		slog.Warn("send otp: mailer", "error", err, "user_id", user.ID)
 	}
-
-	types.WriteJSON(w, http.StatusOK, map[string]any{
-		"sent":     true,
-		"code":     code,
-		"email":    user.Email,
-		"username": user.Username,
-		"name":     name,
-	})
+	types.WriteJSON(w, http.StatusOK, otpSentResponse)
 }
 
 // VerifyOTP handles POST /api/v1/auth/otp/verify.
@@ -136,6 +132,12 @@ func (h *Handler) VerifyOTP(w http.ResponseWriter, r *http.Request) {
 	user, err := h.queries.GetUserByEmail(r.Context(), req.Email)
 	if err != nil {
 		slog.Error("verify otp: get user", "error", err)
+		types.WriteInternalError(w)
+		return
+	}
+	// The sign-in proved the email: an account made without that proof becomes this reader's (claim).
+	if user, err = h.claim(r.Context(), user); err != nil {
+		slog.Error("verify otp: claim", "error", err)
 		types.WriteInternalError(w)
 		return
 	}

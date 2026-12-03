@@ -80,6 +80,7 @@ func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
 		PasswordHash:   pgtype.Text{String: hash, Valid: true},
 		Name:           pgtype.Text{String: req.Name, Valid: req.Name != ""},
 		FavoriteGenres: []string{},
+		EmailVerified:  false, // nobody proved the address: the first proof claims the account
 	})
 	if err != nil {
 		if isUniqueViolation(err) {
@@ -361,9 +362,19 @@ func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Everyone signed in is signed out before the password changes: refresh tokens
+	// here, access tokens by sessions_valid_after below. A failure leaves the link
+	// unused, to try again.
+	if err := h.queries.RevokeAllUserTokens(r.Context(), stored.UserID); err != nil {
+		slog.Error("reset password: revoke tokens", "error", err)
+		types.WriteInternalError(w)
+		return
+	}
+
 	if err := h.queries.UpdateUserPasswordByID(r.Context(), db.UpdateUserPasswordByIDParams{
-		ID:           stored.UserID,
-		PasswordHash: pgtype.Text{String: newHash, Valid: true},
+		ID:                 stored.UserID,
+		PasswordHash:       pgtype.Text{String: newHash, Valid: true},
+		SessionsValidAfter: sessionsCutoff(),
 	}); err != nil {
 		slog.Error("reset password: update user", "error", err)
 		types.WriteInternalError(w)
@@ -372,11 +383,6 @@ func (h *Handler) ResetPassword(w http.ResponseWriter, r *http.Request) {
 
 	if err := h.queries.MarkPasswordResetTokenUsed(r.Context(), stored.ID); err != nil {
 		slog.Warn("reset password: mark used", "error", err)
-	}
-
-	// Revoke all refresh tokens — anyone logged in with the old password is kicked.
-	if err := h.queries.RevokeAllUserTokens(r.Context(), stored.UserID); err != nil {
-		slog.Warn("reset password: revoke tokens", "error", err)
 	}
 
 	types.WriteJSON(w, http.StatusOK, types.SuccessResponse{Message: "Password reset successfully"})
@@ -454,6 +460,7 @@ func (h *Handler) GoogleAuth(w http.ResponseWriter, r *http.Request) {
 			PasswordHash:   pgtype.Text{}, // no password for OAuth users
 			Name:           pgtype.Text{String: name, Valid: true},
 			FavoriteGenres: []string{},
+			EmailVerified:  true, // Google vouched for it
 		})
 		if err != nil {
 			if isUniqueViolation(err) {
@@ -471,6 +478,12 @@ func (h *Handler) GoogleAuth(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	// The sign-in proved the email: an account made without that proof becomes this reader's (claim).
+	if user, err = h.claim(r.Context(), user); err != nil {
+		slog.Error("google auth: claim", "error", err)
+		types.WriteInternalError(w)
+		return
 	}
 
 	accessToken, refreshToken, err := h.issueTokens(r, user.ID)
@@ -587,6 +600,38 @@ func (h *Handler) issueRefreshTokenOnly(r *http.Request, userID uuid.UUID) (stri
 		return "", fmt.Errorf("store refresh token: %w", err)
 	}
 	return rawRefresh, nil
+}
+
+// claim finishes a sign-in that proved the email's owner (an emailed code,
+// Google, Apple). An account made with a bare email and password, by whoever
+// typed that address, becomes theirs: its password goes, and every session and
+// access token made before now stops working (ClaimUnverifiedUser,
+// middleware.SessionLive). Without this, someone could sign up with another
+// person's address first and keep a password into the account its owner later
+// signs in to with Google. A proved account comes back as it was.
+func (h *Handler) claim(ctx context.Context, u db.User) (db.User, error) {
+	if u.EmailVerified {
+		return u, nil
+	}
+	cutoff := sessionsCutoff()
+	_, err := h.queries.ClaimUnverifiedUser(ctx, db.ClaimUnverifiedUserParams{ID: u.ID, SessionsValidAfter: cutoff})
+	switch {
+	case err == nil:
+		slog.Info("unverified account claimed by its email's owner", "user_id", u.ID)
+		// The cutoff refuses its own second (middleware.SessionLive), so the token this sign-in is about to get must
+		// start in the next one. ponytail: a sub-second wait, once per account; a session-epoch claim would avoid it.
+		time.Sleep(time.Until(cutoff.Time.Add(time.Second)))
+	case !errors.Is(err, pgx.ErrNoRows): // no row: a concurrent sign-in proved it first
+		return u, fmt.Errorf("claim unverified account: %w", err)
+	}
+	u.EmailVerified, u.PasswordHash = true, pgtype.Text{}
+	return u, nil
+}
+
+// sessionsCutoff is now as a session cutoff: whole seconds, like the iat of the
+// tokens it is compared with. Tokens issued in that second are refused too.
+func sessionsCutoff() pgtype.Timestamptz {
+	return pgtype.Timestamptz{Time: time.Now().Truncate(time.Second), Valid: true}
 }
 
 // generateSecureToken creates a 32-byte cryptographically random hex string.
