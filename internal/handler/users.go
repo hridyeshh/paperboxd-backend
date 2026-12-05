@@ -10,6 +10,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -267,6 +268,11 @@ func (h *UserHandler) Update(w http.ResponseWriter, r *http.Request) {
 		params.Pronouns = *req.Pronouns
 	}
 	if req.AvatarURL != nil {
+		// The web form sends the avatar back with every save, so an old one stays even if it'd fail the check now.
+		if *req.AvatarURL != target.AvatarUrl.String && !avatarURLAllowed(*req.AvatarURL) {
+			types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "avatar must be an uploaded image")
+			return
+		}
 		params.AvatarUrl = pgtype.Text{String: *req.AvatarURL, Valid: true}
 	}
 	if req.Birthday != nil {
@@ -688,6 +694,10 @@ func (h *UserHandler) UpdateAvatar(w http.ResponseWriter, r *http.Request) {
 		types.WriteError(w, http.StatusBadRequest, types.ErrCodeInvalidRequest, "Invalid JSON body")
 		return
 	}
+	if !avatarURLAllowed(body.AvatarURL) {
+		types.WriteError(w, http.StatusBadRequest, types.ErrCodeValidation, "avatar must be an uploaded image")
+		return
+	}
 
 	// Valid:true with empty string clears the column; non-empty sets it.
 	// Other UpdateUserParams fields default to pgtype.Text{Valid:false} (NULL),
@@ -703,6 +713,23 @@ func (h *UserHandler) UpdateAvatar(w http.ResponseWriter, r *http.Request) {
 	}
 
 	types.WriteJSON(w, http.StatusOK, selfUserResponse(updated))
+}
+
+// avatarURLAllowed: every viewer's device fetches an avatar, so one on a stranger's server would hand them each
+// viewer's IP (a tracking pixel). Allowed: "" (clears), Cloudinary and Google profile photos (hosts that show an
+// uploader no viewer's IP), and data: images (the web's default avatar), which make no request at all.
+func avatarURLAllowed(raw string) bool {
+	if raw == "" {
+		return true
+	}
+	if strings.HasPrefix(raw, "data:image/") {
+		return len(raw) <= 4096
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" {
+		return false
+	}
+	return u.Host == "res.cloudinary.com" || u.Host == "lh3.googleusercontent.com"
 }
 
 // UploadAvatar handles POST /api/v1/users/me/avatar/upload

@@ -97,11 +97,16 @@ LIMIT $2 OFFSET $3;
 -- the account_deletions audit table by RecordAccountDeletion (called first).
 -- The UUID-based placeholders are deterministic and lowercase, satisfying the
 -- column-level UNIQUE constraints and the username_lowercase CHECK.
+-- The profile goes now, not at the 30-day purge: every query that joins users
+-- (likes, followers, threads) shows no name, picture or bio, and is_public = false
+-- hides the rest wherever privacy is checked.
 UPDATE users
 SET deleted_at = NOW(),
     updated_at = NOW(),
     email      = 'd_' || REPLACE(id::text, '-', '') || '@deleted.local',
-    username   = 'd_' || REPLACE(id::text, '-', '')
+    username   = 'd_' || REPLACE(id::text, '-', ''),
+    name = NULL, avatar_url = NULL, banner_url = NULL, bio = NULL, pronouns = '{}', links = '{}',
+    birthday = NULL, gender = NULL, is_public = false, show_on_leaderboard = false
 WHERE id = $1 AND deleted_at IS NULL;
 
 -- name: RecordAccountDeletion :exec

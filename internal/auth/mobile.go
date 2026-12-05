@@ -91,7 +91,7 @@ func toMobileUser(u db.User) mobileUser {
 // simply redeploying with a new one) invalidates every access token, and without
 // a refresh token the app has no way back and silently signs the user out.
 func (m *MobileHandler) issueMobileSession(r *http.Request, userID uuid.UUID) (accessToken, refreshToken string, err error) {
-	accessToken, err = m.issueMobileAccessToken(userID)
+	accessToken, err = m.issueMobileAccessToken(r, userID)
 	if err != nil {
 		return "", "", err
 	}
@@ -102,9 +102,17 @@ func (m *MobileHandler) issueMobileSession(r *http.Request, userID uuid.UUID) (a
 	return accessToken, refreshToken, nil
 }
 
-// issueMobileAccessToken signs a long-lived (cfg.AccessTokenExpiryMobile) JWT.
-// No refresh-token row is persisted — mobile clients call /refresh to re-mint.
-func (m *MobileHandler) issueMobileAccessToken(userID uuid.UUID) (string, error) {
+// renewsWithRefreshToken: the app says (X-Session-Refresh: 1) that it trades its refresh token for a new access token
+// whenever one runs out, as iOS and Android do from their 2026-12 releases.
+func renewsWithRefreshToken(r *http.Request) bool { return r.Header.Get("X-Session-Refresh") == "1" }
+
+// issueMobileAccessToken signs the access token: an app that renews with its refresh token gets the web's short-lived
+// one (cfg.AccessTokenExpiry), so a copied token or a signed-out device's dies within the hour. Older installs, which
+// only ever swap a live token (the Bearer-only refresh), keep the long-lived cfg.AccessTokenExpiryMobile.
+func (m *MobileHandler) issueMobileAccessToken(r *http.Request, userID uuid.UUID) (string, error) {
+	if renewsWithRefreshToken(r) {
+		return token.GenerateRenewable(userID, m.cfg.JWTSecret, m.cfg.AccessTokenExpiry)
+	}
 	return token.Generate(userID, m.cfg.JWTSecret, m.cfg.AccessTokenExpiryMobile)
 }
 
@@ -158,6 +166,10 @@ func (m *MobileHandler) MobileLogin(w http.ResponseWriter, r *http.Request) {
 // MobileRegister handles POST /api/mobile/auth/register.
 // Auto-generates a username from the email so mobile sign-up is single-step.
 func (m *MobileHandler) MobileRegister(w http.ResponseWriter, r *http.Request) {
+	if !m.cfg.LegacySignup { // the same answer for every address (mobile_signup.go)
+		types.WriteError(w, http.StatusGone, types.ErrCodeValidation, "Update PaperBoxd to create an account.")
+		return
+	}
 	var req struct {
 		Email    string `json:"email"`
 		Password string `json:"password"`
@@ -519,6 +531,13 @@ func (m *MobileHandler) MobileRefresh(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		types.WriteError(w, http.StatusUnauthorized, types.ErrCodeInvalidToken, "Invalid access token")
+		return
+	}
+	// Only an old install's long-lived token may swap itself. A renewable one (the web's, an updated app's) would
+	// otherwise trade a copied hour-long token for a fresh month-long session; and once old installs are gone,
+	// MOBILE_LEGACY_REFRESH=false ends this path for everyone.
+	if claims.Renewable || !m.cfg.MobileLegacyRefresh {
+		types.WriteError(w, http.StatusUnauthorized, types.ErrCodeInvalidToken, "Send your refresh token, or sign in again")
 		return
 	}
 	// A claimed account, a reset password or a deleted account ends this token too:

@@ -76,14 +76,8 @@ func (h *Handler) SendRegistrationOTP(w http.ResponseWriter, r *http.Request) {
 		types.WriteInternalError(w)
 		return
 	}
-	if _, err := h.queries.GetUserByEmail(r.Context(), req.Email); err == nil {
-		types.WriteError(w, http.StatusConflict, types.ErrCodeConflict, "Email is already registered")
-		return
-	} else if !errors.Is(err, pgx.ErrNoRows) {
-		slog.Error("register otp: check email", "error", err)
-		types.WriteInternalError(w)
-		return
-	}
+	// No check that the email is free: "already registered" here would tell anyone which addresses have accounts.
+	// The code goes out either way; only the address's owner, at the verify step, learns it has one.
 
 	hash, err := HashPassword(req.Password)
 	if err != nil {
@@ -202,7 +196,11 @@ func (h *Handler) VerifyRegistrationOTP(w http.ResponseWriter, r *http.Request) 
 	if err != nil {
 		if isUniqueViolation(err) {
 			_ = h.queries.MarkOTPUsed(r.Context(), otp.ID)
-			types.WriteError(w, http.StatusConflict, types.ErrCodeConflict, "Username or email already in use")
+			msg := "That username was just taken. Start again with another."
+			if _, err := h.queries.GetUserByEmail(r.Context(), req.Email); err == nil { // the code proved they own it
+				msg = "This email already has an account. Sign in instead."
+			}
+			types.WriteError(w, http.StatusConflict, types.ErrCodeConflict, msg)
 			return
 		}
 		slog.Error("verify registration otp: create user", "error", err)

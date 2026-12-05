@@ -58,7 +58,7 @@ type Querier interface {
 	// user data and must survive. NOT EXISTS rather than NOT IN so a NULL book_id
 	// in the nullable tables can never make the predicate unknown.
 	CleanupStaleBooks(ctx context.Context) (int64, error)
-	// Book-page headline count, cached for every viewer.
+	// Book-page headline count, cached for every viewer, so it counts what a stranger sees: public, live authors.
 	// ponytail: ignores blocks (viewer-independent); the list itself filters them.
 	CountBookThoughts(ctx context.Context, bookID pgtype.UUID) (int64, error)
 	CountFollowers(ctx context.Context, followingID uuid.UUID) (int64, error)
@@ -335,6 +335,9 @@ type Querier interface {
 	// the account_deletions audit table by RecordAccountDeletion (called first).
 	// The UUID-based placeholders are deterministic and lowercase, satisfying the
 	// column-level UNIQUE constraints and the username_lowercase CHECK.
+	// The profile goes now, not at the 30-day purge: every query that joins users
+	// (likes, followers, threads) shows no name, picture or bio, and is_public = false
+	// hides the rest wherever privacy is checked.
 	SoftDeleteUser(ctx context.Context, id uuid.UUID) error
 	// Candidate readers to follow: public, not self, not already followed, not
 	// blocked either way, and with something on their shelf so the feed they

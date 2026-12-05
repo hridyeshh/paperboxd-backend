@@ -35,3 +35,25 @@ func TestRedactPrivateProfileKeepsArraysAndDropsReading(t *testing.T) {
 		}
 	}
 }
+
+// An avatar on a stranger's server would hand them every viewer's IP.
+func TestAvatarURLAllowed(t *testing.T) {
+	for raw, want := range map[string]bool{
+		"": true,
+		"https://res.cloudinary.com/pbx/image/upload/v1/avatars/u1.jpg": true,
+		"https://lh3.googleusercontent.com/a/abc=s96-c":                 true,
+		"data:image/svg+xml,%3Csvg%3E%3C/svg%3E":                        true,
+		"https://res.cloudinary.com/otheracct/image/upload/x.jpg":       true,
+		"https://res.cloudinary.com.evil.in/pbx/x.jpg":                  false,
+		"http://res.cloudinary.com/pbx/image/upload/x.jpg":              false,
+		"https://evil.in/pixel.png":                                     false,
+		"https://pbx@evil.in/x.png":                                     false,
+		"https://res.cloudinary.com:8443/pbx/x.jpg":                     false,
+		"javascript:alert(1)":                                           false,
+		"data:image/svg+xml," + strings.Repeat("a", 5000):               false,
+	} {
+		if got := avatarURLAllowed(raw); got != want {
+			t.Errorf("avatarURLAllowed(%.60q) = %v, want %v", raw, got, want)
+		}
+	}
+}

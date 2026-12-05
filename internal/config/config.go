@@ -25,8 +25,15 @@ type Config struct {
 
 	JWTSecret               string
 	AccessTokenExpiry       time.Duration
-	AccessTokenExpiryMobile time.Duration // longer expiry for tokens issued by /api/mobile/auth/*
-	RefreshTokenExpiry      time.Duration
+	AccessTokenExpiryMobile time.Duration // longer expiry for tokens issued by /api/mobile/auth/* to old installs
+	// MobileLegacyRefresh keeps the Bearer-only /api/mobile/auth/refresh for installs from before refresh tokens.
+	// Set MOBILE_LEGACY_REFRESH=false once they're gone: those still around sign in again.
+	MobileLegacyRefresh bool
+	// LegacySignup keeps the one-step email+password sign-up (/auth/register, /api/mobile/auth/register), which
+	// answers 409 for a taken address. Set LEGACY_SIGNUP=false once the apps sign up with a code: it then says 410 to
+	// everyone, so nobody can test which addresses have accounts.
+	LegacySignup       bool
+	RefreshTokenExpiry time.Duration
 
 	GoogleBooksAPIKey string
 	ISBNdbAPIKey      string
@@ -38,7 +45,11 @@ type Config struct {
 	// ScanUnlimitedEmails are accounts granted every Plus feature, including the scan quota.
 	ScanUnlimitedEmails []string
 
+	// InternalSecret is the web server's: it signs anyone in by email (/auth/google). AdminSecret gates /analytics
+	// and /admin, so the analytics dashboard holds no power to sign in as anyone. Until ADMIN_SECRET is set it is
+	// INTERNAL_SECRET, as both used to be.
 	InternalSecret string
+	AdminSecret    string
 
 	// AllowedGoogleAudiences is the allowlist of Google OAuth client IDs that a
 	// mobile id_token's `aud` claim must match. Google's tokeninfo endpoint
@@ -122,6 +133,8 @@ func Load() (*Config, error) {
 		AccessTokenExpiry:       1 * time.Hour,
 		AccessTokenExpiryMobile: getEnvAsDuration("TOKEN_EXPIRY_MOBILE", 30*24*time.Hour),
 		RefreshTokenExpiry:      30 * 24 * time.Hour,
+		MobileLegacyRefresh:     getEnvAsBool("MOBILE_LEGACY_REFRESH", true),
+		LegacySignup:            getEnvAsBool("LEGACY_SIGNUP", true),
 
 		GoogleBooksAPIKey: getEnv("GOOGLE_BOOKS_API_KEY", ""),
 		ISBNdbAPIKey:      getEnv("ISBNDB_API_KEY", ""),
@@ -133,6 +146,7 @@ func Load() (*Config, error) {
 			"http://localhost:3000,http://localhost:3001"),
 
 		InternalSecret: getEnv("INTERNAL_SECRET", ""),
+		AdminSecret:    getEnv("ADMIN_SECRET", getEnv("INTERNAL_SECRET", "")),
 
 		AllowedGoogleAudiences: getEnvAsStringSlice("GOOGLE_OAUTH_ALLOWED_AUDIENCES", ""),
 

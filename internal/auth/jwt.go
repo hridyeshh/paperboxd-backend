@@ -14,7 +14,7 @@ var (
 	ErrTokenInvalid = token.ErrTokenInvalid
 )
 
-// GenerateAccessToken creates a signed JWT access token.
+// GenerateAccessToken creates a signed JWT access token for the web, whose sessions renew with their refresh token.
 func GenerateAccessToken(userID uuid.UUID, secret string, expiry time.Duration) (string, error) {
-	return token.Generate(userID, secret, expiry)
+	return token.GenerateRenewable(userID, secret, expiry)
 }

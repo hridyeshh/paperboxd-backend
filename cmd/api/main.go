@@ -245,9 +245,12 @@ func main() {
 
 	// Global middleware
 	r.Use(appMiddleware.ClientIP) // the client is X-Forwarded-For's last entry, which Railway's edge appends
+	r.Use(noQueryInLogs)
 	r.Use(chimiddleware.Logger)
 	r.Use(chimiddleware.Recoverer)
 	r.Use(chimiddleware.Timeout(30 * time.Second))
+	// JSON bodies stop at 1 MB; the three upload routes cap their own (5 MB images, message video).
+	r.Use(appMiddleware.BodyCap(1<<20, "/api/v1/users/me/avatar/upload", "/api/v1/users/me/banner/upload", "/api/v1/messages/media"))
 
 	// CORS — origins controlled by CORS_ALLOWED_ORIGINS env var.
 	// Browsers send an Origin header; native mobile clients do not. To support both
@@ -308,6 +311,8 @@ func main() {
 		r.Use(tightLimit(10))
 		r.Post("/login", mobileAuthHandler.MobileLogin)
 		r.Post("/register", mobileAuthHandler.MobileRegister)
+		r.Post("/register/send-otp", mobileAuthHandler.MobileSignupSendCode)
+		r.Post("/register/verify", mobileAuthHandler.MobileSignupVerify)
 		r.Post("/otp/send", mobileAuthHandler.MobileSendOTP)
 		r.Post("/otp/verify", mobileAuthHandler.MobileVerifyOTP)
 		r.Post("/google", mobileAuthHandler.MobileGoogleAuth)
@@ -535,7 +540,7 @@ func main() {
 
 		// Analytics (admin-gated via X-Internal-Secret, not user-token gated)
 		r.Route("/analytics", func(r chi.Router) {
-			r.Use(appMiddleware.RequireInternalSecret(cfg.InternalSecret))
+			r.Use(appMiddleware.RequireInternalSecret(cfg.AdminSecret))
 			r.Get("/overview", analyticsHandler.Overview)
 			r.Get("/users", analyticsHandler.Users)
 			r.Get("/features", analyticsHandler.Features)
@@ -547,7 +552,7 @@ func main() {
 		// by a user token: there is no admin role on users, so a Bearer JWT proves
 		// nothing about who is allowed to run destructive maintenance.
 		r.Route("/admin", func(r chi.Router) {
-			r.Use(appMiddleware.RequireInternalSecret(cfg.InternalSecret))
+			r.Use(appMiddleware.RequireInternalSecret(cfg.AdminSecret))
 			r.Delete("/cleanup-books", bookHandler.CleanupStaleBooks)
 			r.Post("/leaderboard/rebuild", leaderboardHandler.RebuildLeaderboard)
 		})
@@ -741,4 +746,14 @@ func runMigrations(databaseURL string) error {
 		return fmt.Errorf("apply migrations: %w", err)
 	}
 	return nil
+}
+
+// noQueryInLogs keeps query strings out of chi's Logger, which prints r.RequestURI: some carry tokens or personal
+// data (Google Play's RTDN ?token=, search terms). Handlers read r.URL, which keeps them.
+func noQueryInLogs(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r = r.WithContext(r.Context()) // a copy: the caller's request stays as it was
+		r.RequestURI = r.URL.EscapedPath()
+		next.ServeHTTP(w, r)
+	})
 }

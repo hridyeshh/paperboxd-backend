@@ -245,6 +245,10 @@ FROM bookshelf bs
 JOIN users u ON bs.user_id = u.id
 WHERE bs.book_id = sqlc.arg(book_id)
   AND (bs.rating IS NOT NULL OR (bs.review IS NOT NULL AND bs.review != ''))
+  -- A private reader's reviews reach only their followers, as on their profile; a deleted one's, nobody.
+  AND u.deleted_at IS NULL
+  AND (u.is_public OR u.id = sqlc.arg(viewer_id)
+       OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = sqlc.arg(viewer_id) AND f.following_id = u.id))
   AND NOT EXISTS (
       SELECT 1 FROM blocks bl
       WHERE (bl.blocker_id = sqlc.arg(viewer_id) AND bl.blocked_id = bs.user_id)
@@ -270,6 +274,7 @@ JOIN users u ON bs.user_id = u.id
 JOIN follows f ON f.following_id = bs.user_id
 WHERE bs.book_id = $1
   AND f.follower_id = $2
+  AND u.deleted_at IS NULL
   AND (bs.rating IS NOT NULL OR (bs.review IS NOT NULL AND bs.review != ''))
 ORDER BY bs.reviewed_at DESC NULLS LAST
 LIMIT 20;

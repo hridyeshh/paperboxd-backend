@@ -2,7 +2,8 @@ version: '3.8'
 
 services:
   postgres:
-    image: postgres:16-alpine
+    # Same Postgres as prod: migrations need the vector extension (000017).
+    image: pgvector/pgvector:pg16
     container_name: paperboxd_postgres
     environment:
       POSTGRES_USER: paperboxd

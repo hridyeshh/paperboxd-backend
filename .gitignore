@@ -17,3 +17,8 @@ graphify-out/
 *.p8
 google-services.json
 GoogleService-Info.plist
+
+# Local build output (go build in the repo root); the deploy builds its own.
+/api
+/main
+/seed-daily

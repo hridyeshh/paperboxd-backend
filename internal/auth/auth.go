@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,10 @@ var emailRegex = regexp.MustCompile(`^[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-
 
 // Register handles POST /api/v1/auth/register
 func (h *Handler) Register(w http.ResponseWriter, r *http.Request) {
+	if !h.cfg.LegacySignup { // the web signs up with a code (register_otp.go); this one says which emails are taken
+		types.WriteError(w, http.StatusGone, types.ErrCodeValidation, "Sign up with the emailed code instead.")
+		return
+	}
 	var req types.RegisterRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		types.WriteError(w, http.StatusBadRequest, types.ErrCodeInvalidRequest, "Invalid JSON body")
@@ -414,8 +419,8 @@ func (h *Handler) Logout(w http.ResponseWriter, r *http.Request) {
 // Server-to-server only. Next.js calls this after verifying Google identity via NextAuth.
 // Finds or creates a user by email, then issues Go JWT tokens.
 func (h *Handler) GoogleAuth(w http.ResponseWriter, r *http.Request) {
-	// Verify shared secret
-	if h.cfg.InternalSecret == "" || r.Header.Get("X-Internal-Secret") != h.cfg.InternalSecret {
+	// Verify shared secret, in constant time: a timing difference would give it away a byte at a time.
+	if h.cfg.InternalSecret == "" || subtle.ConstantTimeCompare([]byte(r.Header.Get("X-Internal-Secret")), []byte(h.cfg.InternalSecret)) != 1 {
 		types.WriteError(w, http.StatusUnauthorized, types.ErrCodeUnauthorized, "Unauthorized")
 		return
 	}

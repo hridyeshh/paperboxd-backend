@@ -64,11 +64,13 @@ func (q *Queries) CheckThoughtReposted(ctx context.Context, arg CheckThoughtRepo
 }
 
 const countBookThoughts = `-- name: CountBookThoughts :one
-SELECT COUNT(*) FROM thoughts
-WHERE book_id = $1 AND is_private = false AND thread_root_id IS NULL
+SELECT COUNT(*) FROM thoughts t
+JOIN users u ON u.id = t.user_id
+WHERE t.book_id = $1 AND t.is_private = false AND t.thread_root_id IS NULL
+  AND u.deleted_at IS NULL AND u.is_public
 `
 
-// Book-page headline count, cached for every viewer.
+// Book-page headline count, cached for every viewer, so it counts what a stranger sees: public, live authors.
 // ponytail: ignores blocks (viewer-independent); the list itself filters them.
 func (q *Queries) CountBookThoughts(ctx context.Context, bookID pgtype.UUID) (int64, error) {
 	row := q.db.QueryRow(ctx, countBookThoughts, bookID)
@@ -248,6 +250,10 @@ FROM thoughts de
 JOIN users u ON de.user_id = u.id
 WHERE de.book_id = $1 AND de.is_private = false
   AND de.thread_root_id IS NULL
+  -- A private reader's thoughts reach only their followers, as on their profile; a deleted one's, nobody.
+  AND u.deleted_at IS NULL
+  AND (u.is_public OR u.id = $2
+       OR EXISTS (SELECT 1 FROM follows f WHERE f.follower_id = $2 AND f.following_id = u.id))
   AND NOT EXISTS (
       SELECT 1 FROM blocks bl
       WHERE (bl.blocker_id = $2 AND bl.blocked_id = de.user_id)

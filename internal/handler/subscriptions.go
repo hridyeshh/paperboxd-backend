@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"log/slog"
@@ -324,7 +325,7 @@ func (h *SubscriptionHandler) AppleWebhook(w http.ResponseWriter, r *http.Reques
 // makes every notification type the same one update.
 // POST /api/v1/webhooks/google?token=<GOOGLE_PLAY_RTDN_TOKEN>
 func (h *SubscriptionHandler) GoogleWebhook(w http.ResponseWriter, r *http.Request) {
-	if h.Play == nil || h.Config.GooglePlayRTDNToken == "" || r.URL.Query().Get("token") != h.Config.GooglePlayRTDNToken {
+	if h.Play == nil || h.Config.GooglePlayRTDNToken == "" || subtle.ConstantTimeCompare([]byte(r.URL.Query().Get("token")), []byte(h.Config.GooglePlayRTDNToken)) != 1 {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}

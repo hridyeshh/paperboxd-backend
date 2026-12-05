@@ -12,17 +12,29 @@ import (
 	"github.com/google/uuid"
 )
 
-// Claims holds the JWT payload.
+// Claims holds the JWT payload. Renewable: the token's session renews with its refresh token (the web, and apps that
+// say so), so it is short-lived and the mobile Bearer-only refresh, kept for old installs, won't stretch it.
 type Claims struct {
-	UserID uuid.UUID `json:"user_id"`
+	UserID    uuid.UUID `json:"user_id"`
+	Renewable bool      `json:"rnw,omitempty"`
 	jwt.RegisteredClaims
 }
 
-// Generate creates a signed HS256 JWT access token.
+// Generate creates a signed HS256 JWT access token for a session that renews only by swapping it (old app installs).
 func Generate(userID uuid.UUID, secret string, expiry time.Duration) (string, error) {
+	return sign(userID, secret, expiry, false)
+}
+
+// GenerateRenewable creates one for a session that renews with its refresh token.
+func GenerateRenewable(userID uuid.UUID, secret string, expiry time.Duration) (string, error) {
+	return sign(userID, secret, expiry, true)
+}
+
+func sign(userID uuid.UUID, secret string, expiry time.Duration, renewable bool) (string, error) {
 	now := time.Now()
 	claims := Claims{
-		UserID: userID,
+		UserID:    userID,
+		Renewable: renewable,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   userID.String(),
 			IssuedAt:  jwt.NewNumericDate(now),
